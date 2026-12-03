@@ -3,7 +3,7 @@ import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { LoginPage } from './components/LoginPage';
 import { Layout } from './components/Layout';
 import { DashboardModule } from './modules/DashboardModule';
-import { useModuleAccess } from './lib/permissions';
+import { isSystemsKey, useModuleAccess } from './lib/permissions';
 
 // Módulos pesados cargados bajo demanda: reducen el bundle inicial (antes ~3.4 MB en un solo chunk).
 const AdminModule = lazy(() => import('./modules/AdminModule').then((m) => ({ default: m.AdminModule })));
@@ -26,6 +26,7 @@ const CorreosModule = lazy(() => import('./modules/correos/CorreosModule').then(
 const VerificarCertificado = lazy(() => import('./modules/correos/VerificarCertificado'));
 const ActaPrint = lazy(() => import('./modules/feedback/ActaPrint'));
 const PublicSign = lazy(() => import('./modules/feedback/PublicSign'));
+const SistemasApp = lazy(() => import('./modules/sistemas/SistemasApp'));
 
 function ModuleFallback() {
   return (
@@ -48,7 +49,7 @@ function AppContent() {
 
   // VAF Analytics se abre desde un enlace directo, pero ya NO es público: muestra nombres y notas de personas, así que exige
   // sesión. La base entrega solo lo que la persona puede ver (el administrador, todo).
-  if (activeModule === 'vaf-analytics') {
+  if (activeModule === 'vaf-analytics' && !isSystemsKey(user?.role)) {
     if (loading) {
       return (
         <div className="min-h-screen bg-gray-100 flex items-center justify-center">
@@ -98,6 +99,15 @@ function AppContent() {
 
   if (!user) {
     return <LoginPage />;
+  }
+
+  // Rol Sistemas: su propia consola con el módulo de copias de seguridad y nada más (también se refuerza en la función y la base).
+  if (isSystemsKey(user.role)) {
+    return (
+      <Suspense fallback={<ModuleFallback />}>
+        <SistemasApp />
+      </Suspense>
+    );
   }
 
   // Informes PDF del evaluador (individual y grupal), sin menú lateral

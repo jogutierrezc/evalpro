@@ -44,7 +44,7 @@ export default function RolePermissionsPanel({ role, allRoles, onBack }: { role:
       const isConfigured = perms.includes(CONFIGURED);
       setConfigured(isConfigured);
       // Sin configurar: se parte de lo que el rol ve hoy, para que guardar no cambie nada por sorpresa.
-      setGranted(new Set(isConfigured ? perms : MODULES.filter((m) => !m.adminOnly && legacyAllows(role.key, m.legacyRoles)).map((m) => m.id)));
+      setGranted(new Set(isConfigured ? perms : MODULES.filter((m) => !m.systemsOnly && !m.adminOnly && legacyAllows(role.key, m.legacyRoles)).map((m) => m.id)));
 
       const fts = ((ftRes.data as FormTypeRow[]) || []);
       setFormTypes(fts);
@@ -73,7 +73,7 @@ export default function RolePermissionsPanel({ role, allRoles, onBack }: { role:
       // 1) Módulos: se reemplazan las filas del rol y se marca como configurado.
       const del = await supabase.from('role_permissions').delete().eq('role_key', role.key);
       if (del.error) throw del.error;
-      const rows = [CONFIGURED, ...MODULES.filter((m) => !m.adminOnly && !m.locked && granted.has(m.id)).map((m) => m.id)]
+      const rows = [CONFIGURED, ...MODULES.filter((m) => !m.systemsOnly && !m.adminOnly && !m.locked && granted.has(m.id)).map((m) => m.id)]
         .map((module_id) => ({ role_key: role.key, module_id }));
       const ins = await supabase.from('role_permissions').insert(rows);
       if (ins.error) throw ins.error;
@@ -185,7 +185,7 @@ export default function RolePermissionsPanel({ role, allRoles, onBack }: { role:
       <div key={tab} className="animate-in">
       {tab === 'modulos' && (
         <ul className="divide-y divide-slate-100 rounded border border-slate-200 bg-white">
-          {MODULES.map((m) => {
+          {MODULES.filter((m) => !m.systemsOnly).map((m) => {
             const fixed = m.locked || m.adminOnly;
             const checked = m.locked ? true : m.adminOnly ? false : granted.has(m.id);
             return (

@@ -11,6 +11,8 @@ export interface ModuleDef {
   legacyRoles: string[];
   locked?: boolean;
   adminOnly?: boolean;
+  /** Solo el rol «sistemas» (copias de seguridad). No se asigna desde la pantalla de roles ni lo ve administración. */
+  systemsOnly?: boolean;
 }
 
 export const MODULES: ModuleDef[] = [
@@ -27,10 +29,13 @@ export const MODULES: ModuleDef[] = [
   { id: 'correos', label: 'Correos', description: 'Envíos, plantillas y bitácora de correo.', legacyRoles: ['admin'], adminOnly: true },
   { id: 'reports', label: 'Informes', description: 'Informes institucionales.', legacyRoles: ['admin'], adminOnly: true },
   { id: 'export', label: 'Exportar', description: 'Exportación de datos.', legacyRoles: ['admin'], adminOnly: true },
+  { id: 'backups', label: 'Copias de seguridad', description: 'Genera y descarga la copia de seguridad del sistema (base de datos y storage).', legacyRoles: [], systemsOnly: true },
   { id: 'admin', label: 'Administración', description: 'Usuarios, roles, formularios y períodos.', legacyRoles: ['admin'], adminOnly: true },
 ];
 
 export const CONFIGURED = '__configured__';
+
+export const isSystemsKey = (role?: string | null) => (role || '').toString().toLowerCase() === 'sistemas';
 
 export const isAdminKey = (role?: string | null) =>
   ['admin', 'administrador', 'superadmin'].includes((role || '').toString().toLowerCase());
@@ -80,6 +85,9 @@ export function useModuleAccess(role?: string | null) {
   const can = useCallback((moduleId: string): boolean => {
     const def = MODULES.find((m) => m.id === moduleId);
     if (!def || !role) return false;
+    // El rol Sistemas ve únicamente su módulo; el módulo de copias no lo ve nadie más.
+    if (isSystemsKey(role)) return moduleId === 'backups';
+    if (def.systemsOnly) return false;
     if (isAdminKey(role)) return true;
     if (def.adminOnly) return false;
     if (def.locked) return true;
