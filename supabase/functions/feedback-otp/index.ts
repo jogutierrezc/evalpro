@@ -78,7 +78,7 @@ const mask = (email?: string | null) => {
 // Campos que se sellan con la firma (mismo conjunto que protege el trigger de la base).
 async function contentHash(a: any): Promise<string> {
   const c = [a.oficina, a.numero, a.fecha, a.lugar, a.hora_inicio, a.hora_fin, a.objetivo, a.asistentes, a.tipo, a.seguimiento,
-    a.agenda, a.desarrollo, a.convocatoria, a.compromisos, a.anexo, a.transcriptor, a.evaluator_id, a.evaluated_id, a.resultados ?? null];
+    a.agenda, a.desarrollo, a.convocatoria, a.compromisos, a.anexo, a.transcriptor, a.evaluator_id, a.evaluated_id, a.resultados ?? null, a.plantilla ?? 'BUC'];
   return sha256(JSON.stringify(c));
 }
 

@@ -8,9 +8,9 @@ import { exportarExcel } from './resultados';
 import { SignDialog } from './SignDialog';
 import { StatePill } from './FeedbackModule';
 import type { FeedbackRow } from './FeedbackModule';
-import { ActaRow, TOTAL_CHECKS, actaState, faltantes, isLocked, newId, shortName, startsWithVerb } from './types';
+import { ActaRow, PLANTILLAS, Plantilla, TOTAL_CHECKS, actaState, faltantes, isLocked, newId, shortName, startsWithVerb } from './types';
 
-const CONTENT_FIELDS = ['oficina', 'numero', 'fecha', 'lugar', 'hora_inicio', 'hora_fin', 'objetivo', 'asistentes', 'tipo', 'seguimiento', 'agenda', 'desarrollo', 'convocatoria', 'compromisos', 'anexo', 'transcriptor', 'resultados'] as const;
+const CONTENT_FIELDS = ['oficina', 'plantilla', 'numero', 'fecha', 'lugar', 'hora_inicio', 'hora_fin', 'objetivo', 'asistentes', 'tipo', 'seguimiento', 'agenda', 'desarrollo', 'convocatoria', 'compromisos', 'anexo', 'transcriptor', 'resultados'] as const;
 const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 function Field({ id, label, hint, warn, children }: { id: string; label: string; hint?: string; warn?: boolean; children: React.ReactNode }) {
@@ -222,6 +222,11 @@ export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Pro
           <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-2 [overscroll-behavior:contain]">
           <fieldset disabled={disabled} className="m-0 min-w-0 border-0 p-0">
             <Section title="Encabezado">
+              <Field id="fb-plantilla" label="Plantilla del acta (campus)">
+                <select id="fb-plantilla" className="ui-input" value={a.plantilla} onChange={(e) => edit({ plantilla: e.target.value as Plantilla })}>
+                  {(Object.keys(PLANTILLAS) as Plantilla[]).map((k) => <option key={k} value={k}>{PLANTILLAS[k].campus} · {PLANTILLAS[k].codigo}</option>)}
+                </select>
+              </Field>
               <Field id="fb-oficina" label="Oficina productora"><input id="fb-oficina" className="ui-input" value={a.oficina} onChange={(e) => edit({ oficina: e.target.value })} /></Field>
               <div className="grid grid-cols-2 gap-3">
                 <Field id="fb-numero" label="No. de acta"><input id="fb-numero" className="ui-input" value={a.numero} placeholder="Ej. 014-2026" onChange={(e) => edit({ numero: e.target.value })} /></Field>

@@ -1,11 +1,12 @@
 import './acta.css';
-import { ActaRow, Person, fechaCorta, fechaLarga, hora12, sello, shortName } from './types';
+import { ActaRow, PLANTILLAS, Plantilla, Person, fechaCorta, fechaLarga, hora12, sello, shortName } from './types';
 import { ResultadosPagina } from './ResultadosPaper';
 import { Resultados, paginar } from './resultados';
 
 const logo = (f: string) => `${import.meta.env.BASE_URL}acta/${f}`;
 
-function Header({ oficina }: { oficina: string }) {
+function Header({ oficina, plantilla }: { oficina: string; plantilla: Plantilla }) {
+  const pl = PLANTILLAS[plantilla];
   return (
     <div className="ph-wrap"><div className="ph">
       <div className="ph-top">
@@ -15,13 +16,13 @@ function Header({ oficina }: { oficina: string }) {
         <span className="sep" />
         <div className="udes"><img src={logo('udes.png')} alt="Universidad de Santander, vigilada MinEducación, SNIES 2832" /></div>
         <span className="sep" />
-        <div className="acr"><img src={logo('acreditada.png')} alt="Acreditada de alta calidad" /></div>
+        {pl.acreditada && <div className="acr"><img src={logo('acreditada.png')} alt="Acreditada de alta calidad" /></div>}
         <div className="eq"><img src={logo('equaa.jpg')} alt="Acreditación internacional EQUAA" /></div>
       </div>
       <div className="ph-bot">
         <div className="of" data-f="oficina">{oficina.toUpperCase()}</div>
-        <div className="ac">ACTA<br />GED-FT-032-BUC</div>
-        <div>Versión: 09</div>
+        <div className="ac" data-f="plantilla">ACTA<br />{pl.codigo}</div>
+        <div>Versión: {pl.version}</div>
       </div>
     </div></div>
   );
@@ -51,20 +52,21 @@ function Signature({ person, signedAt, signId }: { person: Person; signedAt: str
 }
 
 interface Props {
-  acta: Pick<ActaRow, 'oficina' | 'numero' | 'fecha' | 'lugar' | 'hora_inicio' | 'hora_fin' | 'objetivo' | 'asistentes' | 'tipo' | 'seguimiento' | 'agenda' | 'desarrollo' | 'convocatoria' | 'compromisos' | 'anexo' | 'transcriptor' | 'evaluator_signed_at' | 'evaluator_sign_id' | 'evaluated_signed_at' | 'evaluated_sign_id' | 'content_hash'> & { resultados?: Resultados | null };
+  acta: Pick<ActaRow, 'oficina' | 'plantilla' | 'numero' | 'fecha' | 'lugar' | 'hora_inicio' | 'hora_fin' | 'objetivo' | 'asistentes' | 'tipo' | 'seguimiento' | 'agenda' | 'desarrollo' | 'convocatoria' | 'compromisos' | 'anexo' | 'transcriptor' | 'evaluator_signed_at' | 'evaluator_sign_id' | 'evaluated_signed_at' | 'evaluated_sign_id' | 'content_hash'> & { resultados?: Resultados | null };
   evaluator: Person;
   evaluated: Person;
   /** En el editor, un clic sobre el acta salta al campo. */
   onField?: (field: string) => void;
 }
 
-/** Réplica del formato institucional GED-FT-032-BUC v09, en tamaño carta (US Letter). El contenido extenso continúa en la página siguiente al imprimir. */
+/** Réplica del formato institucional GED-FT-032-BUC v09 (y variantes VAL y CUC), en tamaño carta (US Letter). El contenido extenso continúa en la página siguiente al imprimir. */
 export function ActaPaper({ acta: a, evaluator, evaluated, onField }: Props) {
   const tipo = a.tipo === 'nueva' ? 'Reunión nueva' : 'Lectura y/o Firma del acta anterior';
   const click = onField ? (e: React.MouseEvent) => {
     const el = (e.target as HTMLElement).closest('[data-f]') as HTMLElement | null;
     if (el?.dataset.f) onField(el.dataset.f);
   } : undefined;
+  const pl = PLANTILLAS[a.plantilla];
   const sealed = a.evaluator_signed_at && a.evaluated_signed_at;
   // Los resultados de la evaluación van dentro de "IV. Desarrollo": páginas extra justo después de la primera.
   const resPages = a.resultados ? paginar(a.resultados) : [];
@@ -74,7 +76,7 @@ export function ActaPaper({ acta: a, evaluator, evaluated, onField }: Props) {
   return (
     <div className="acta" data-interactive={onField ? '' : undefined} onClick={click}>
       <article className="acta-page" aria-label="Acta, página 1">
-        <Header oficina={a.oficina} /><div className="pb">
+        <Header oficina={a.oficina} plantilla={a.plantilla} /><div className="pb">
         <div className="info">
           <div className="a" data-f="numero"><b>No. de Acta:</b>{a.numero}</div>
           <div className="b" data-f="fecha"><b>Fecha:</b>{fechaLarga(a.fecha)}</div>
@@ -101,14 +103,14 @@ export function ActaPaper({ acta: a, evaluator, evaluated, onField }: Props) {
 
       {a.resultados && resPages.map((pg, i) => (
         <article className="acta-page" aria-label={`Acta, página ${i + 2}: resultados de la evaluación`} key={`res${i}`}>
-          <Header oficina={a.oficina} /><div className="pb">
+          <Header oficina={a.oficina} plantilla={a.plantilla} /><div className="pb">
           <ResultadosPagina res={a.resultados!} page={pg} evaluated={evaluated} evaluator={evaluator} />
           </div><span className="pg-no">Página {i + 2} de {total}</span>
         </article>
       ))}
 
       <article className="acta-page" aria-label={`Acta, página ${pgCompromisos}`}>
-        <Header oficina={a.oficina} /><div className="pb">
+        <Header oficina={a.oficina} plantilla={a.plantilla} /><div className="pb">
         <div className="cp">
           <div className="band">COMPROMISOS</div>
           <div className="hd"><div>ACTIVIDAD</div><div>RESPONSABLE</div><div>FECHA</div></div>
@@ -135,19 +137,15 @@ export function ActaPaper({ acta: a, evaluator, evaluated, onField }: Props) {
       </article>
 
       <article className="acta-page" aria-label={`Acta, página ${total}`}>
-        <Header oficina={a.oficina} /><div className="pb">
+        <Header oficina={a.oficina} plantilla={a.plantilla} /><div className="pb">
         <div className="cc">
           <h3>CONTROL DE CAMBIOS</h3>
           <div className="tb">
-            <div className="r1"><div><b>VERSIÓN</b><br />09</div><div className="h" style={{ display: 'grid', placeItems: 'center' }}>RESPONSABLE</div></div>
-            <div className="r1"><div><b>FECHA APROBACIÓN</b><br />01/12/2025</div><div>Wilneider Plata Arguello<br />Coordinador Nacional de Gestión Documental</div></div>
+            <div className="r1"><div><b>VERSIÓN</b><br />{pl.version}</div><div className="h" style={{ display: 'grid', placeItems: 'center' }}>RESPONSABLE</div></div>
+            <div className="r1"><div><b>FECHA APROBACIÓN</b><br />{pl.aprobacion}</div><div>Wilneider Plata Arguello<br />Coordinador Nacional de Gestión Documental</div></div>
             <div className="h">DESCRIPCIÓN DEL CAMBIO</div>
             <div>
-              Se ajusta logos del encabezado:<br />
-              Se incluye el logotipo para Acreditación Institucional Nacional Alta Calidad.<br />
-              Se incluye el logo de la agencia EQUAA junto a la inscripción “Acreditación Internacional Multicampus”.<br /><br />
-              Se ajusta la trazabilidad del formato a GED-FT-032-BUC.<br /><br />
-              Se ajustan entradas y presentación del control de cambios, según Procedimiento de Control de Documentos y Registros.
+              {pl.cambios.map((t, i) => <span key={i}>{t}<br /></span>)}
             </div>
           </div>
         </div>

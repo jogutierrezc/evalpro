@@ -1,6 +1,44 @@
 import { supabase } from '../../lib/supabase';
 import type { Resultados } from './resultados';
 
+/** Plantilla institucional del acta según el campus. El código es trazabilidad ISO 9001: no se edita a mano. */
+export type Plantilla = 'BUC' | 'VAL' | 'CUC';
+
+export interface PlantillaInfo {
+  campus: string;
+  codigo: string;
+  version: string;
+  aprobacion: string;
+  /** Logo de Acreditación Institucional Alta Calidad en el encabezado (solo Bucaramanga). */
+  acreditada: boolean;
+  cambios: string[];
+}
+
+export const PLANTILLAS: Record<Plantilla, PlantillaInfo> = {
+  BUC: {
+    campus: 'Bucaramanga', codigo: 'GED-FT-032-BUC', version: '09', aprobacion: '01/12/2025', acreditada: true,
+    cambios: [
+      'Se ajusta logos del encabezado:',
+      'Se incluye el logotipo para Acreditación Institucional Nacional Alta Calidad.',
+      'Se incluye el logo de la agencia EQUAA junto a la inscripción “Acreditación Internacional Multicampus”.',
+      '',
+      'Se ajusta la trazabilidad del formato a GED-FT-032-BUC.',
+      '',
+      'Se ajustan entradas y presentación del control de cambios, según Procedimiento de Control de Documentos y Registros.',
+    ],
+  },
+  VAL: { campus: 'Valledupar', codigo: 'GED-FT-004-VAL', version: '0', aprobacion: '01/12/2025', acreditada: false, cambios: ['Versión de prueba.'] },
+  CUC: { campus: 'Cúcuta', codigo: 'GED-FT-004-CUC', version: '0', aprobacion: '01/12/2025', acreditada: false, cambios: ['Versión de prueba.'] },
+};
+
+/** Deduce la plantilla del campus del usuario; Bucaramanga si no se reconoce. */
+export function plantillaDeCampus(campus: string | null | undefined): Plantilla {
+  const c = (campus || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (c.includes('valledupar')) return 'VAL';
+  if (c.includes('cucuta')) return 'CUC';
+  return 'BUC';
+}
+
 export interface Compromiso {
   id: string;
   act: string;
@@ -15,6 +53,7 @@ export interface ActaRow {
   evaluated_id: string;
   period_id: string | null;
   oficina: string;
+  plantilla: Plantilla;
   numero: string;
   fecha: string | null;
   lugar: string;
@@ -71,6 +110,7 @@ export const hhmm = (t: string | null | undefined) => (t ? t.slice(0, 5) : '');
 export function normalizeActa(raw: any): ActaRow {
   return {
     ...raw,
+    plantilla: raw.plantilla in PLANTILLAS ? raw.plantilla : 'BUC',
     hora_inicio: raw.hora_inicio ? hhmm(raw.hora_inicio) : null,
     hora_fin: raw.hora_fin ? hhmm(raw.hora_fin) : null,
     compromisos: Array.isArray(raw.compromisos) ? raw.compromisos : [],

@@ -9,7 +9,7 @@ import { ActaEditor } from './ActaEditor';
 import { exportarExcel, fetchResultados } from './resultados';
 import { isAdminRole, useFeedbackAccess } from './useFeedbackAccess';
 import { scoreFromResponses } from './scoring';
-import { ActaRow, ActaState, Person, STATE_LABEL, actaState, newId, normalizeActa } from './types';
+import { ActaRow, ActaState, Person, STATE_LABEL, actaState, newId, normalizeActa, plantillaDeCampus } from './types';
 
 export interface FeedbackRow {
   evaluationId: string;
@@ -186,11 +186,12 @@ export function FeedbackModule() {
         office = o?.name || '';
       }
       // Los resultados por criterio entran al Desarrollo por defecto. Si fallan, el acta se crea igual y se pueden agregar después.
+      const { data: cu } = await supabase.from('users').select('campus').eq('id', r.evaluator.id).maybeSingle();
       const resultados = await fetchResultados(r.evaluationId).catch(() => null);
       const today = new Date(); const iso = new Date(today.getTime() - today.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
       const { data, error: e } = await supabase.from('feedback_actas').insert({
         evaluation_id: r.evaluationId, evaluator_id: r.evaluator.id, evaluated_id: r.evaluated.id, period_id: r.periodId,
-        oficina: office, numero: `${String((count || 0) + 1).padStart(3, '0')}-${year}`, fecha: iso,
+        oficina: office, plantilla: plantillaDeCampus((cu as any)?.campus), numero: `${String((count || 0) + 1).padStart(3, '0')}-${year}`, fecha: iso,
         asistentes: `${r.evaluator.nombre}, ${r.evaluator.cargo} (evaluador)\n${r.evaluated.nombre}, ${r.evaluated.cargo} (evaluado)`,
         transcriptor: r.evaluator.nombre, compromisos: [{ id: newId(), act: '', resp: '', fecha: '' }], resultados,
       }).select('*').single();
