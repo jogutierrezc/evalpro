@@ -19,6 +19,7 @@ import { EvaluationForm } from './evaluations/EvaluationForm';
 import { HistoricalScoresChart } from '../components/HistoricalScoresChart';
 import { CollaboratorDashboard } from './dashboard/CollaboratorDashboard';
 import { isPeriodActive } from '../hooks/usePeriods';
+import { loadCandidatePool, resolveTemplateAccess, RoleRow, RelationRow } from '../lib/evaluationRelations';
 
 export function DashboardModule() {
   const { user } = useAuth();
@@ -194,288 +195,41 @@ export function DashboardModule() {
       const formTypeMap: Record<string, any> = {};
       (ftsData || []).forEach((ft: any) => { formTypeMap[ft.key] = ft; });
 
-      const normalizeStr = (s: any) => (s || '').toString().toLowerCase().normalize('NFD').replace(/[^\w\s-]/g, '').replace(/[\u0300-\u036f]/g, '').trim();
-
-
-      let userRoleNorm = normalizeStr(user.role);
-      const userRoleId = user.role_id;
-      let userRoleKey = user.role; // The canonical key from roles table
-      let userRoleLabel = user.role; // The label from roles table
-
-      console.log('[Dashboard] ==== ROLE DETECTION ====');
-      console.log('[Dashboard] User:', user.full_name);
-      console.log('[Dashboard] Original role:', user.role);
-      console.log('[Dashboard] Normalized role:', userRoleNorm);
-      console.log('[Dashboard] Role ID:', userRoleId);
-
-      // Try to canonicalize role key if possible AND get both key and label
-      try {
-        const { data: allRoles } = await supabase.from('roles').select('id,key,label');
-        const rolesList = (allRoles || []) as any[];
-
-        // First try to match by role_id
-        let roleObj = null;
-        if (userRoleId) {
-          roleObj = rolesList.find((r) => r.id === userRoleId);
-        }
-
-        // If not found by ID, try by string match
-        if (!roleObj) {
-          const direct = rolesList.find((r) => r.key === user.role);
-          if (direct) {
-            roleObj = direct;
-          } else {
-            const target = normalizeStr(user.role);
-            roleObj = rolesList.find((rr) => normalizeStr(rr.label) === target || normalizeStr(rr.key) === target);
-          }
-        }
-
-        if (roleObj) {
-          userRoleKey = roleObj.key;
-          userRoleLabel = roleObj.label;
-          userRoleNorm = normalizeStr(roleObj.key);
-          console.log('[Dashboard] ✅ Found role - Key:', roleObj.key, ', Label:', roleObj.label);
-        } else {
-          console.warn('[Dashboard] ⚠️ Role not found in roles table:', user.role);
-        }
-      } catch (e) {
-        console.warn('Error fetching roles for normalization', e);
-      }
-      console.log('[Dashboard] Final - Key:', userRoleKey, ', Label:', userRoleLabel, ', Normalized:', userRoleNorm);
-      console.log('[Dashboard] ============================');
-
       const map: Record<string, User[]> = {};
       const selfMap: Record<string, boolean> = {};
 
-      // Helper: filter candidates by manager relationship (strict) + office/campus fallback
-      const filterByManagerRelation = async (cands: any[]): Promise<any[]> => {
-        if (!user?.id) return [];
-        const evaluatorId = user.id;
-        const evaluatorCampus = user.campus || '';
+      try {
+        // Lógica única compartida con Evaluaciones (src/lib/evaluationRelations.ts)
+        const { data: rolesRows } = await supabase.from('roles').select('id,key,label');
+        const roles = (rolesRows || []) as RoleRow[];
+        const { data: relRows } = await supabase.from('form_type_relations').select('*').in('form_type_key', Array.from(new Set([...tplTypes, ...availableTemplates.map((t: any) => t.key).filter(Boolean)])));
+        const relsByType: Record<string, RelationRow[]> = {};
+        ((relRows || []) as RelationRow[]).forEach((r) => { (relsByType[r.form_type_key] ||= []).push(r); });
+        const pool = await loadCandidatePool(user as User, activePeriod?.id);
 
-        console.log(`[Dashboard] filterByManagerRelation - Evaluator ID: ${evaluatorId}`);
-        console.log(`[Dashboard] filterByManagerRelation - Candidates to filter:`, cands.length, cands.map(c => ({ id: c.id, name: c.full_name, role: c.role })));
-
-        // 1) Collect managed users via `user_managers` table and `users.manager_id`
-        const { data: managedRows } = await supabase.from('user_managers').select('user_id').eq('manager_id', evaluatorId);
-        const managedIdsFromTable = (managedRows || []).map((r: any) => r.user_id).filter(Boolean);
-        console.log(`[Dashboard] filterByManagerRelation - IDs from user_managers:`, managedIdsFromTable);
-
-        const { data: directManaged } = await supabase.from('users').select('id').eq('manager_id', evaluatorId);
-        const directManagedIds = (directManaged || []).map((r: any) => r.id).filter(Boolean);
-        console.log(`[Dashboard] filterByManagerRelation - IDs from users.manager_id:`, directManagedIds);
-
-        const managedIds = new Set([...(managedIdsFromTable || []), ...(directManagedIds || [])]);
-        console.log(`[Dashboard] filterByManagerRelation - Combined managed IDs:`, Array.from(managedIds));
-
-        // 2) Filter by manager relationship (prioritario)
-        let finalCandidates = (cands || []).filter((cand) => {
-          const hasMatch = managedIds.has(cand.id);
-          if (managedIds.size <= 5 && cands.length <= 10) {
-            console.log(`[Dashboard] Checking candidate ${cand.full_name} (ID: ${cand.id}): ${hasMatch ? 'MATCH' : 'NO MATCH'}`);
-          }
-          return hasMatch;
-        });
-        console.log(`[Dashboard] filterByManagerRelation - Direct reports after filtering:`, finalCandidates.length, finalCandidates.map(c => ({ name: c.full_name, id: c.id })));
-
-        // 3) Fallback: si no hay reportes directos, buscar por oficina compartida
-        if (finalCandidates.length === 0) {
-          console.log(`[Dashboard] No direct reports found, trying office-based fallback...`);
-          
-          const { data: evalLinks } = await supabase.from('collaborator_offices').select('office_id').eq('collaborator_id', evaluatorId);
-          const officeIds = (evalLinks || []).map((l: any) => l.office_id).filter(Boolean);
-          
-          if (officeIds.length > 0) {
-            const { data: colLinks } = await supabase.from('collaborator_offices').select('collaborator_id').in('office_id', officeIds);
-            const officeCandidateIds = Array.from(new Set((colLinks || []).map((l: any) => l.collaborator_id).filter(Boolean)));
-            
-            // Excluir al evaluador mismo
-            const filtered = (cands || []).filter(c => 
-              officeCandidateIds.includes(c.id) && c.id !== evaluatorId
-            );
-            
-            if (filtered.length > 0) {
-              finalCandidates = filtered;
-              console.log(`[Dashboard] Office fallback found ${filtered.length} candidates`);
-            }
-          }
-          
-          // Fallback adicional: misma office_id en users
-          if (finalCandidates.length === 0 && user.office_id) {
-            const officeCandidates = (cands || []).filter(c => 
-              c.office_id === user.office_id && c.id !== evaluatorId
-            );
-            if (officeCandidates.length > 0) {
-              finalCandidates = officeCandidates;
-              console.log(`[Dashboard] Office_id fallback found ${officeCandidates.length} candidates`);
-            }
-          }
+        for (const tpl of availableTemplates) {
+          const typeKey = tpl.key || tpl.type;
+          const access = resolveTemplateAccess({
+            roles,
+            me: user as User,
+            formTypeRels: relsByType[typeKey] || relsByType[tpl.type] || [],
+            pool,
+            legacyRoles: (formTypeMap[typeKey] || formTypeMap[tpl.type])?.roles,
+          });
+          selfMap[tpl.id] = access.canSelf;
+          map[tpl.id] = access.candidates;
         }
-
-        // 4) Filter by campus - UNLESS evaluator has campus = 'Todos' or 'Todas'
-        const canEvaluateAllCampuses = evaluatorCampus.toLowerCase() === 'todos' ||
-          evaluatorCampus.toLowerCase() === 'todas' ||
-          !evaluatorCampus; // If no campus assigned, allow all
-
-        if (canEvaluateAllCampuses) {
-          console.log(`[Dashboard] Manager ${user.full_name} has campus="${evaluatorCampus}" - can evaluate all campuses`);
-          return finalCandidates;
-        } else {
-          // Filter by same campus
-          const sameCampusReports = finalCandidates.filter(cand => {
-            const candCampus = (cand.campus || '').toString();
-            return candCampus === evaluatorCampus;
-          });
-
-          console.log(`[Dashboard] Manager ${user.full_name} (campus: ${evaluatorCampus}) - filtered ${finalCandidates.length} to ${sameCampusReports.length} same-campus reports`);
-          return sameCampusReports;
-        }
-      };
-
-      for (const tpl of availableTemplates) {
-        try {
-          let tplTypeKey = tpl.key || tpl.type; // prefer key if available
-
-          console.log(`[Dashboard] ---- Processing template: ${tpl.name} (type: ${tplTypeKey}) ----`);
-
-          // Fetch relations for this form type
-          const { data: allRels } = await supabase
-            .from('form_type_relations')
-            .select('*')
-            .eq('form_type_key', tplTypeKey);
-
-          console.log(`[Dashboard] Found ${(allRels || []).length} relations for form type "${tplTypeKey}":`, allRels);
-
-          // 1. Determine Relations (Evaluator)
-          let rels = [];
-          if (userRoleId) {
-            rels = (allRels || []).filter((r: any) => r.evaluator_role_id === userRoleId);
-            console.log(`[Dashboard] Matched by role_id (${userRoleId}):`, rels.length, 'relations');
-          }
-
-          if (rels.length === 0) {
-            // Try with normalized role key
-            const relsByNormalized = (allRels || []).filter((r: any) => normalizeStr(r.evaluator_role_key) === userRoleNorm);
-            console.log(`[Dashboard] Matched by normalized role key (${userRoleNorm}):`, relsByNormalized.length, 'relations');
-
-            // Try with original user role
-            const relsByOriginal = (allRels || []).filter((r: any) => normalizeStr(r.evaluator_role_key) === normalizeStr(user.role));
-            console.log(`[Dashboard] Matched by original role (${user.role}):`, relsByOriginal.length, 'relations');
-
-            rels = relsByNormalized.length > 0 ? relsByNormalized : relsByOriginal;
-
-            // Last fallback to generic manager keywords
-            if (rels.length === 0) {
-              const genericManagerRels = (allRels || []).filter((r: any) => {
-                const k = normalizeStr(r.evaluator_role_key);
-                return ['office_manager', 'officemanager', 'lider', 'jefe', 'director', 'coordinador', 'lider_proceso', 'lider_vaf'].includes(k);
-              });
-              // Solo roles de jefatura: un rol sin relaciones de evaluador (p. ej. colaborador) no debe heredar candidatos.
-              if (genericManagerRels.length > 0 && /jefe|director|coordinador|lider|manager|vicerrect|rector/.test(userRoleNorm)) rels = genericManagerRels;
-            }
-          }
-
-          // 2. Determine Self-Eval
-          let canSelfEval = false;
-
-          // Check if there's a self-evaluation relation (evaluator_role_key == evaluated_role_key == user's role)
-          const selfRelations = (allRels || []).filter((r: any) => {
-            const evalRoleNorm = normalizeStr(r.evaluator_role_key);
-            const evaldRoleNorm = normalizeStr(r.evaluated_role_key);
-            
-            // Must be the same role (self)
-            if (evalRoleNorm !== evaldRoleNorm) return false;
-            
-            // Must match user's role
-            return evalRoleNorm === userRoleNorm || 
-                   evalRoleNorm === normalizeStr(userRoleKey) ||
-                   evalRoleNorm === normalizeStr(userRoleLabel);
-          });
-
-          if (selfRelations.length > 0) {
-            canSelfEval = true;
-            console.log(`[Dashboard] Self-eval ALLOWED via form_type_relations (self-relation) for ${tpl.name}`);
-          }
-
-          // Fallback: If no relations defined at all, check form_types.roles
-          // This handles pure self-eval forms that don't use form_type_relations
-          if (!canSelfEval && rels.length === 0) {
-            const ft = formTypeMap[tplTypeKey] || formTypeMap[tpl.type];
-            if (ft && ft.roles && Array.isArray(ft.roles)) {
-              const hasRoleKey = ft.roles.some((r: string) => normalizeStr(r) === normalizeStr(userRoleKey));
-              const hasRoleLabel = ft.roles.some((r: string) => normalizeStr(r) === normalizeStr(userRoleLabel));
-              const hasNormalizedRole = ft.roles.some((r: string) => normalizeStr(r) === userRoleNorm);
-              const hasOriginalRole = ft.roles.some((r: string) => normalizeStr(r) === normalizeStr(user.role));
-
-              canSelfEval = hasRoleKey || hasRoleLabel || hasNormalizedRole || hasOriginalRole;
-
-              console.log(`[Dashboard] Self-eval check via form_types.roles for ${tpl.name}:`, {
-                hasRoleKey,
-                hasRoleLabel,
-                hasNormalizedRole,
-                hasOriginalRole,
-                canSelfEval,
-                userRoleKey,
-                userRoleLabel,
-                formTypeRoles: ft.roles
-              });
-            }
-          }
-
-          console.log(`[Dashboard] Final canSelfEval for ${tpl.name}: ${canSelfEval}`);
-
-          selfMap[tpl.id] = canSelfEval;
-
-          // 3. Determine Candidates (Evaluated)
-          // Una relación evaluador = evaluado (mismo rol) es AUTOEVALUACIÓN: nunca habilita evaluar a otras personas.
-          const evalRels = rels.filter((r: any) => {
-            if (r.evaluator_role_id && r.evaluated_role_id && r.evaluator_role_id === r.evaluated_role_id) return false;
-            return normalizeStr(r.evaluator_role_key) !== normalizeStr(r.evaluated_role_key);
-          });
-          if (evalRels.length === 0) {
-            // If no relations, we have no candidates to evaluate (other than self, handled above)
-            map[tpl.id] = [];
-            continue;
-          }
-
-          // Get target roles/IDs
-          const targetRoleIds = new Set(evalRels.map((r: any) => r.evaluated_role_id).filter(Boolean));
-          const targetRoleKeys = new Set(evalRels.map((r: any) => normalizeStr(r.evaluated_role_key)));
-
-          const { data: candidates } = await supabase.from('users').select('*');
-
-          let eligible = (candidates || []).filter((u: any) => {
-            if (user && u.id === user.id) return false; // exclude self
-            if (u.role_id && targetRoleIds.has(u.role_id)) return true;
-            if (targetRoleKeys.has(normalizeStr(u.role))) return true;
-            return false;
-          });
-
-          // Filter by manager relation (STRICT - NO FALLBACK TO OFFICE/CAMPUS)
-          const managedCandidates = await filterByManagerRelation(eligible);
-
-          // ONLY use direct manager relationship - no office or campus fallback
-          if (managedCandidates.length > 0) {
-            map[tpl.id] = managedCandidates;
-            console.log(`[Dashboard] Template ${tpl.name}: Found ${managedCandidates.length} direct reports (manager relationship)`);
-          } else {
-            // No fallback - if no direct reports, show empty
-            map[tpl.id] = [];
-            console.log(`[Dashboard] Template ${tpl.name}: No direct reports found for this manager`);
-          }
-
-        } catch (err) {
-          console.warn('[Dashboard] Error processing template', tpl.id, err);
-          map[tpl.id] = [];
-          selfMap[tpl.id] = false;
-        }
+      } catch (err) {
+        console.warn('[Dashboard] Error resolviendo candidatos', err);
+        availableTemplates.forEach((t) => { map[t.id] = map[t.id] || []; selfMap[t.id] = selfMap[t.id] || false; });
       }
+
 
       setManagerCandidatesMap(map);
       setSelfEvalAllowedMap(selfMap);
 
     })();
-  }, [availableTemplates, user]);
+  }, [availableTemplates, user, activePeriod?.id]);
 
   const handleCloseForm = () => {
     setSelectedEvaluation(null);

@@ -526,30 +526,21 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
               const evaluatedRoleIds = evaluatedIdsByFormType[tpl.type] || new Set<string>();
               const strictFiltered = filterUsersByRoles(strictUsers, evaluatedRoles, evaluatedRoleIds);
 
-              if (strictFiltered.length > 0) {
-                candidatesMap[tpl.id] = strictFiltered;
-                console.debug(`[EvaluationsModule] Template ${tpl.name}: Found ${strictFiltered.length} strict candidates.`);
-              } else {
-                // Fallback to office candidates, BUT filtered by role
-                const officeUsers = allPotentialUsers.filter(u => officeCandidateIds.includes(u.id));
-                const officeFiltered = filterUsersByRoles(officeUsers, evaluatedRoles, evaluatedRoleIds);
+              // Une TODAS las fuentes (antes era jefe directo O oficina, y un solo subordinado directo ocultaba al resto):
+              //   1) subordinados directos (de cualquier campus), 2) misma oficina, 3) mismo campus con el rol evaluado.
+              const evaluatorCampus = (user as any).campus || '';
+              const sameCampus = (cand: any) =>
+                !evaluatorCampus || evaluatorCampus === 'Todas' || (cand.campus || '').toString() === evaluatorCampus;
+              const officeUsers = allPotentialUsers.filter(u => officeCandidateIds.includes(u.id));
+              const officeFiltered = filterUsersByRoles(officeUsers, evaluatedRoles, evaluatedRoleIds).filter(sameCampus);
+              const campusFiltered = filterUsersByRoles(await loadCampusUsers(), evaluatedRoles, evaluatedRoleIds);
 
-                // Apply strict campus filter for office fallback
-                const evaluatorCampus = (user as any).campus || '';
-                let finalOfficeCandidates = officeFiltered.filter(cand => {
-                  const candCampus = (cand.campus || '').toString();
-                  const campusMatches = !evaluatorCampus || evaluatorCampus === 'Todas' || evaluatorCampus === '' ? true : candCampus === evaluatorCampus;
-                  return campusMatches;
-                });
-
-                // Sin jefe directo ni oficina en común: respeta la relación de roles y ofrece los del mismo campus
-                if (finalOfficeCandidates.length === 0) {
-                  finalOfficeCandidates = filterUsersByRoles(await loadCampusUsers(), evaluatedRoles, evaluatedRoleIds);
-                }
-
-                candidatesMap[tpl.id] = finalOfficeCandidates;
-                console.debug(`[EvaluationsModule] Template ${tpl.name}: Found ${finalOfficeCandidates.length} office fallback candidates (filtered by role).`);
-              }
+              const merged = new Map<string, User>();
+              [...strictFiltered, ...officeFiltered, ...campusFiltered].forEach(c => {
+                if (c.id !== user.id && !merged.has(c.id)) merged.set(c.id, c);
+              });
+              candidatesMap[tpl.id] = Array.from(merged.values());
+              console.debug(`[EvaluationsModule] Template ${tpl.name}: strict=${strictFiltered.length} office=${officeFiltered.length} campus=${campusFiltered.length} total=${merged.size}`);
 
               // Check if there are candidates to evaluate (excluding self, which is already excluded from officeCandidates)
               // strictCandidates might include self if I manage myself? Unlikely.
