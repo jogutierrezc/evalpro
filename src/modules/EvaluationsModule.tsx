@@ -157,6 +157,8 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
       // remove diacritics and case differences). This reduces cases where older rows store labels instead of keys.
       let canonicalRole: string | null = null;
       const normalizeStr = (s: any) => (s || '').toString().toLowerCase().normalize('NFD').replace(/[^\w\s-]/g, '').replace(/[\u0300-\u036f]/g, '').trim();
+      // Comparaci\u00f3n tolerante de roles: "L\u00edder de Proceso", "lider_proceso" y "lider-proceso" son el mismo rol.
+      const normKey = (s: any) => normalizeStr(s).replace(/[\s_-]+/g, '_');
       let rolesData: any[] = [];
       if (user) {
         try {
@@ -223,12 +225,12 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
             .select('*')
             .in('form_type_key', normalizedAllowed);
 
-          const userRoleNorm = normalizeStr(canonicalRole);
+          const userRoleNorm = normKey(canonicalRole);
           const relevantRels = (allRels || []).filter((r: any) => {
             if (userRoleId) {
               if (r.evaluated_role_id === userRoleId || r.evaluator_role_id === userRoleId) return true;
             }
-            return normalizeStr(r.evaluated_role_key) === userRoleNorm || normalizeStr(r.evaluator_role_key) === userRoleNorm;
+            return normKey(r.evaluated_role_key) === userRoleNorm || normKey(r.evaluator_role_key) === userRoleNorm;
           });
           relationKeys = relevantRels.map((r: any) => r.form_type_key);
         }
@@ -303,25 +305,27 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
             let evaluatorRels: any[] = [];
             const formTypesWithRelations = new Set<string>();
             try {
-              const { data: allRels } = await supabase.from('form_type_relations').select('form_type_key,evaluated_role_key,evaluator_role_key');
+              const { data: allRels } = await supabase.from('form_type_relations').select('*');
               const rels = (allRels || []) as any[];
               rels.forEach((rel) => formTypesWithRelations.add(rel.form_type_key));
 
-              // build a set of normalized evaluator identifiers to match against (key, label, raw role)
+              // Identidad del rol del evaluador: id (estable ante renombres), clave y etiqueta normalizadas
               const normalizedTargets = new Set<string>();
-              if (canonicalRole) normalizedTargets.add(normalizeStr(canonicalRole));
-              if (user && (user as any).role) normalizedTargets.add(normalizeStr((user as any).role));
-              // include any roles from rolesData that match the user's role normalized
-              const matchedRoleEntry = rolesData && rolesData.length > 0 ? rolesData.find((r: any) => normalizeStr(r.key) === normalizeStr((user as any).role) || normalizeStr(r.label) === normalizeStr((user as any).role)) : null;
+              const targetRoleIds = new Set<string>();
+              if (canonicalRole) normalizedTargets.add(normKey(canonicalRole));
+              if ((user as any).role) normalizedTargets.add(normKey((user as any).role));
+              if ((user as any).role_id) targetRoleIds.add((user as any).role_id);
+              const matchedRoleEntry = rolesData.find((r: any) => normKey(r.key) === normKey((user as any).role) || normKey(r.label) === normKey((user as any).role) || r.id === (user as any).role_id);
               if (matchedRoleEntry) {
-                normalizedTargets.add(normalizeStr(matchedRoleEntry.key));
-                normalizedTargets.add(normalizeStr(matchedRoleEntry.label));
+                normalizedTargets.add(normKey(matchedRoleEntry.key));
+                normalizedTargets.add(normKey(matchedRoleEntry.label));
+                if (matchedRoleEntry.id) targetRoleIds.add(matchedRoleEntry.id);
               }
 
-              evaluatorRels = rels.filter((rel) => {
-                const relEvalNorm = normalizeStr(rel.evaluator_role_key || '');
-                return normalizedTargets.has(relEvalNorm);
-              });
+              evaluatorRels = rels.filter((rel) =>
+                (rel.evaluator_role_id && targetRoleIds.has(rel.evaluator_role_id)) ||
+                normalizedTargets.has(normKey(rel.evaluator_role_key))
+              );
             } catch (e) {
               evaluatorRels = [];
             }
@@ -332,13 +336,19 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
             // Relaciones evaluador = evaluado (mismo rol) son AUTOEVALUACIÓN: se separan y nunca habilitan evaluar a otras personas.
             const relsByFormType: Record<string, string[]> = {};
             const selfFormTypes = new Set<string>();
+            const evaluatedIdsByFormType: Record<string, Set<string>> = {};
             (evaluatorRels || []).forEach((rel: any) => {
-              if (normalizeStr(rel.evaluated_role_key) === normalizeStr(rel.evaluator_role_key)) {
+              const sameRole = (rel.evaluated_role_id && rel.evaluated_role_id === rel.evaluator_role_id)
+                || normKey(rel.evaluated_role_key) === normKey(rel.evaluator_role_key);
+              if (sameRole) {
                 selfFormTypes.add(rel.form_type_key);
                 return;
               }
               if (!relsByFormType[rel.form_type_key]) relsByFormType[rel.form_type_key] = [];
               if (!relsByFormType[rel.form_type_key].includes(rel.evaluated_role_key)) relsByFormType[rel.form_type_key].push(rel.evaluated_role_key);
+              if (rel.evaluated_role_id) {
+                (evaluatedIdsByFormType[rel.form_type_key] ||= new Set()).add(rel.evaluated_role_id);
+              }
             });
 
             // Pre-fetch potential candidates (Strict & Office)
@@ -422,22 +432,46 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
             }
 
             // Helper to filter users by role list
-            const filterUsersByRoles = (users: any[], targetRoles: string[]) => {
+            const filterUsersByRoles = (users: any[], targetRoles: string[], targetRoleIds: Set<string> = new Set()) => {
               const targetRolesNormalized = new Set<string>();
-              // resolve labels
-              const roleKeyToLabel: Record<string, string> = {};
-              (rolesData || []).forEach((r: any) => { roleKeyToLabel[r.key] = r.label; });
+              const ids = new Set<string>(targetRoleIds);
+              const roleKeyToEntry: Record<string, any> = {};
+              (rolesData || []).forEach((r: any) => { roleKeyToEntry[normKey(r.key)] = r; });
 
-              targetRoles.forEach(r => targetRolesNormalized.add(normalizeStr(r)));
               targetRoles.forEach(k => {
-                const label = roleKeyToLabel[k];
-                if (label) targetRolesNormalized.add(normalizeStr(label));
+                targetRolesNormalized.add(normKey(k));
+                const entry = roleKeyToEntry[normKey(k)];
+                if (entry) {
+                  targetRolesNormalized.add(normKey(entry.label));
+                  if (entry.id) ids.add(entry.id);
+                }
               });
 
-              return users.filter(u => {
-                const r = normalizeStr(u.role);
-                return targetRolesNormalized.has(r);
-              });
+              // Coincide por role_id (estable) o por clave/etiqueta normalizada
+              return users.filter(u => (u.role_id && ids.has(u.role_id)) || targetRolesNormalized.has(normKey(u.role)));
+            };
+
+            // Último respaldo: usuarios del mismo campus con el rol evaluado (cuando no hay jefe directo ni oficina en común)
+            let campusUsersCache: any[] | null = null;
+            const loadCampusUsers = async () => {
+              if (campusUsersCache) return campusUsersCache;
+              const evaluatorCampus = (user as any).campus;
+              const rows: any[] = [];
+              for (let from = 0; ; from += 1000) {
+                let q = supabase.from('users').select('*').range(from, from + 999);
+                if (evaluatorCampus && evaluatorCampus !== 'Todas') q = q.eq('campus', evaluatorCampus);
+                const { data } = await q;
+                rows.push(...(data || []));
+                if (!data || data.length < 1000) break;
+              }
+              let list = rows.filter(u => u.id !== evaluatorId);
+              if (period) {
+                const { data: pc } = await supabase.from('period_collaborators').select('user_id').eq('period_id', period.id).eq('is_active', true);
+                const ids = new Set((pc || []).map((r: any) => r.user_id));
+                if (ids.size > 0) list = list.filter(u => ids.has(u.id));
+              }
+              campusUsersCache = list;
+              return list;
             };
 
             // for each template in tplList, resolve candidates
@@ -489,7 +523,8 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
 
               // Filter strict candidates by role
               const strictUsers = allPotentialUsers.filter(u => strictCandidateIds.includes(u.id));
-              const strictFiltered = filterUsersByRoles(strictUsers, evaluatedRoles);
+              const evaluatedRoleIds = evaluatedIdsByFormType[tpl.type] || new Set<string>();
+              const strictFiltered = filterUsersByRoles(strictUsers, evaluatedRoles, evaluatedRoleIds);
 
               if (strictFiltered.length > 0) {
                 candidatesMap[tpl.id] = strictFiltered;
@@ -497,15 +532,20 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
               } else {
                 // Fallback to office candidates, BUT filtered by role
                 const officeUsers = allPotentialUsers.filter(u => officeCandidateIds.includes(u.id));
-                const officeFiltered = filterUsersByRoles(officeUsers, evaluatedRoles);
+                const officeFiltered = filterUsersByRoles(officeUsers, evaluatedRoles, evaluatedRoleIds);
 
                 // Apply strict campus filter for office fallback
                 const evaluatorCampus = (user as any).campus || '';
-                const finalOfficeCandidates = officeFiltered.filter(cand => {
+                let finalOfficeCandidates = officeFiltered.filter(cand => {
                   const candCampus = (cand.campus || '').toString();
                   const campusMatches = !evaluatorCampus || evaluatorCampus === 'Todas' || evaluatorCampus === '' ? true : candCampus === evaluatorCampus;
                   return campusMatches;
                 });
+
+                // Sin jefe directo ni oficina en común: respeta la relación de roles y ofrece los del mismo campus
+                if (finalOfficeCandidates.length === 0) {
+                  finalOfficeCandidates = filterUsersByRoles(await loadCampusUsers(), evaluatedRoles, evaluatedRoleIds);
+                }
 
                 candidatesMap[tpl.id] = finalOfficeCandidates;
                 console.debug(`[EvaluationsModule] Template ${tpl.name}: Found ${finalOfficeCandidates.length} office fallback candidates (filtered by role).`);

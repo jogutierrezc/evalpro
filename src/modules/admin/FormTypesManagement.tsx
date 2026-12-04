@@ -90,17 +90,32 @@ export default function FormTypesManagement() {
         if (error) throw error;
         // update relations: delete existing and insert new
         try {
-          await supabase.from('form_type_relations').delete().eq('form_type_key', form.key);
+          // Seguro ante fallos: primero inserta las nuevas y solo después borra las anteriores,
+          // así un error de inserción no deja el tipo sin relaciones.
+          const { data: oldRels, error: oldErr } = await supabase.from('form_type_relations').select('id').eq('form_type_key', form.key);
+          if (oldErr) throw oldErr;
+          const seen = new Set<string>();
           const inserts = (form.relations || []).map(r => ({
             form_type_key: form.key,
             evaluator_role_key: r.evaluator,
             evaluated_role_key: r.evaluated,
             evaluator_role_id: availableRoles.find(ar => ar.key === r.evaluator)?.id || null,
             evaluated_role_id: availableRoles.find(ar => ar.key === r.evaluated)?.id || null
-          })).filter(r => r.evaluator_role_key && r.evaluated_role_key); // Only insert valid relations
+          })).filter(r => {
+            if (!r.evaluator_role_key || !r.evaluated_role_key) return false;
+            const k = `${r.evaluator_role_key}>${r.evaluated_role_key}`;
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
           if (inserts.length > 0) {
             const { error: insErr } = await supabase.from('form_type_relations').insert(inserts);
             if (insErr) throw insErr;
+          }
+          const oldIds = (oldRels || []).map((r: any) => r.id);
+          if (oldIds.length > 0) {
+            const { error: delErr } = await supabase.from('form_type_relations').delete().in('id', oldIds);
+            if (delErr) throw delErr;
           }
         } catch (rerr) {
           console.error('Error saving relations', rerr);

@@ -24,7 +24,7 @@
 // Despliegue: CONTENEDOR=supabase-edge-functions-igzwb7zrr2rv7r9etq0hah43 bash supabase/subir-funcion.sh backups
 
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
-import { Sha256 } from 'https://deno.land/std@0.168.0/hash/sha256.ts';
+import { createHash } from 'node:crypto';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7';
 import postgres from 'npm:postgres@3.4.4';
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'npm:fflate@0.8.2';
@@ -231,7 +231,7 @@ async function runBackup(id: string, tipo: string) {
 
     /* 4. Partes en el bucket privado y huella del .zip completo */
     await progress({ fase: 'guardando', tablas_total: tables.length, tablas_hechas: tables.length, filas: rows, archivos_total: objs.length, archivos_hechos: objs.length }, true);
-    const sha = new Sha256();
+    const sha = createHash('sha256');
     let part: Uint8Array[] = [];
     let partSize = 0;
     let n = 0;
@@ -262,7 +262,7 @@ async function runBackup(id: string, tipo: string) {
     await flush();
 
     await admin.from('system_backups').update({
-      estado: 'ok', terminado_en: finishedAt, archivo: prefix, partes: n, bytes: total, sha256: sha.hex(),
+      estado: 'ok', terminado_en: finishedAt, archivo: prefix, partes: n, bytes: total, sha256: sha.digest('hex'),
       tablas: tables.length, filas: rows, archivos: objs.length, bytes_archivos: storageBytes,
       progreso: { fase: 'listo', segundos: Math.round((Date.now() - started) / 1000) }, error: null,
     }).eq('id', id);
