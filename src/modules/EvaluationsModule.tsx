@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { supabase, Evaluation, EvaluationTemplate, User } from '../lib/supabase';
 import { EvaluationForm } from './evaluations/EvaluationForm';
 import { EvaluatorView } from './evaluations/EvaluatorView';
+import { loadCandidatePool, resolveTemplateAccess, RoleRow, RelationRow } from '../lib/evaluationRelations';
 
 
 /** Fecha de hoy en la zona horaria del equipo (AAAA-MM-DD). toISOString() daría la fecha UTC y desfasa el día por la tarde-noche. */
@@ -299,267 +300,40 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
         // Load evaluation candidates per template based on form_type_relations where user is evaluator
         if (user && canonicalRole) {
           try {
-            console.debug('[EvaluationsModule] Loading relation-based candidates. User role:', user.role, 'Canonical role:', canonicalRole);
+            // Regla única (src/lib/evaluationRelations.ts): se muestra a quien cumple LAS DOS condiciones:
+            //   1) su rol es uno de los que el rol del evaluador evalúa en este formulario (form_type_relations), y
+            //   2) el evaluador es su jefe inmediato (users.manager_id o user_managers).
+            const { data: relRows } = await supabase.from('form_type_relations').select('*').in('form_type_key', tplList.map((t) => t.type));
+            const relsByType: Record<string, RelationRow[]> = {};
+            ((relRows || []) as RelationRow[]).forEach((r) => { (relsByType[r.form_type_key] ||= []).push(r); });
+            const pool = await loadCandidatePool(user as User, period?.id);
 
-            // Load all form_type_relations and filter client-side using normalized comparisons.
-            let evaluatorRels: any[] = [];
-            const formTypesWithRelations = new Set<string>();
-            try {
-              const { data: allRels } = await supabase.from('form_type_relations').select('*');
-              const rels = (allRels || []) as any[];
-              rels.forEach((rel) => formTypesWithRelations.add(rel.form_type_key));
-
-              // Identidad del rol del evaluador: id (estable ante renombres), clave y etiqueta normalizadas
-              const normalizedTargets = new Set<string>();
-              const targetRoleIds = new Set<string>();
-              if (canonicalRole) normalizedTargets.add(normKey(canonicalRole));
-              if ((user as any).role) normalizedTargets.add(normKey((user as any).role));
-              if ((user as any).role_id) targetRoleIds.add((user as any).role_id);
-              const matchedRoleEntry = rolesData.find((r: any) => normKey(r.key) === normKey((user as any).role) || normKey(r.label) === normKey((user as any).role) || r.id === (user as any).role_id);
-              if (matchedRoleEntry) {
-                normalizedTargets.add(normKey(matchedRoleEntry.key));
-                normalizedTargets.add(normKey(matchedRoleEntry.label));
-                if (matchedRoleEntry.id) targetRoleIds.add(matchedRoleEntry.id);
-              }
-
-              evaluatorRels = rels.filter((rel) =>
-                (rel.evaluator_role_id && targetRoleIds.has(rel.evaluator_role_id)) ||
-                normalizedTargets.has(normKey(rel.evaluator_role_key))
-              );
-            } catch (e) {
-              evaluatorRels = [];
-            }
-
-            console.debug('[EvaluationsModule] Evaluator relations found (normalized filter):', evaluatorRels);
-
-            // group by form_type_key -> evaluated_role_keys (deduplicated)
-            // Relaciones evaluador = evaluado (mismo rol) son AUTOEVALUACIÓN: se separan y nunca habilitan evaluar a otras personas.
-            const relsByFormType: Record<string, string[]> = {};
-            const selfFormTypes = new Set<string>();
-            const evaluatedIdsByFormType: Record<string, Set<string>> = {};
-            (evaluatorRels || []).forEach((rel: any) => {
-              const sameRole = (rel.evaluated_role_id && rel.evaluated_role_id === rel.evaluator_role_id)
-                || normKey(rel.evaluated_role_key) === normKey(rel.evaluator_role_key);
-              if (sameRole) {
-                selfFormTypes.add(rel.form_type_key);
-                return;
-              }
-              if (!relsByFormType[rel.form_type_key]) relsByFormType[rel.form_type_key] = [];
-              if (!relsByFormType[rel.form_type_key].includes(rel.evaluated_role_key)) relsByFormType[rel.form_type_key].push(rel.evaluated_role_key);
-              if (rel.evaluated_role_id) {
-                (evaluatedIdsByFormType[rel.form_type_key] ||= new Set()).add(rel.evaluated_role_id);
-              }
-            });
-
-            // Pre-fetch potential candidates (Strict & Office)
-            const evaluatorId = (user as any).id;
-
-            // 1. Strict Candidates (Direct Subordinates)
-            const { data: managedRows } = await supabase.from('user_managers').select('user_id').eq('manager_id', evaluatorId);
-            const managedIdsFromTable = (managedRows || []).map((r: any) => r.user_id).filter(Boolean);
-            const { data: directManaged } = await supabase.from('users').select('id').eq('manager_id', evaluatorId);
-            const directManagedIds = (directManaged || []).map((r: any) => r.id).filter(Boolean);
-            const strictCandidateIds = Array.from(new Set([...(managedIdsFromTable || []), ...(directManagedIds || [])]));
-
-            // 2. Office Candidates (Same Office/Campus)
-            // load evaluator's office links
-            const { data: evalLinks } = await supabase.from('collaborator_offices').select('office_id').eq('collaborator_id', user.id);
-            const officeIds = (evalLinks || []).map((l: any) => l.office_id).filter(Boolean);
-            let officeCandidateIds: string[] = [];
-            if (officeIds.length > 0) {
-              const { data: colLinks } = await supabase.from('collaborator_offices').select('collaborator_id').in('office_id', officeIds);
-              officeCandidateIds = Array.from(new Set((colLinks || []).map((l: any) => l.collaborator_id).filter(Boolean)));
-            }
-            // fallback to user.office_id
-            if (user.office_id) {
-              const { data: officeUsers } = await supabase.from('users').select('id').eq('office_id', user.office_id);
-              const officeUserIds = (officeUsers || []).map((u: any) => u.id).filter(Boolean);
-              officeCandidateIds = Array.from(new Set([...officeCandidateIds, ...officeUserIds]));
-            }
-            // Remove self from office candidates
-            officeCandidateIds = officeCandidateIds.filter(id => id !== evaluatorId);
-
-            // Fetch user details for all potential candidates to filter by role
-            let allPotentialUsers: any[] = [];
-
-            // Fix: Allow broad access for high-level roles (e.g. Vicerrector evaluating Directors)
-            // This ensures they can see candidates across the entire campus, not just their office or direct reports.
-            const isBroadAccess = ['vicerrector', 'rector'].some(k => normalizeStr(canonicalRole).includes(k));
-
-            if (isBroadAccess) {
-              console.debug('[EvaluationsModule] High-level role detected, loading campus users for broad candidate search.');
-              const evaluatorCampus = (user as any).campus;
-              let query = supabase.from('users').select('*');
-
-              // If specific campus, limit to it. If 'Todas' or undefined, fetch all (assuming high-level oversight).
-              if (evaluatorCampus && evaluatorCampus !== 'Todas') {
-                query = query.eq('campus', evaluatorCampus);
-              }
-
-              const { data: broadUsers } = await query;
-              const userMap = new Map();
-              (broadUsers || []).forEach((u: any) => userMap.set(u.id, u));
-
-              // Ensure strict candidates (direct reports) are included even if different campus
-              const missingStrict = strictCandidateIds.filter(id => !userMap.has(id));
-              if (missingStrict.length > 0) {
-                const { data: extra } = await supabase.from('users').select('*').in('id', missingStrict);
-                (extra || []).forEach((u: any) => userMap.set(u.id, u));
-              }
-
-              allPotentialUsers = Array.from(userMap.values());
-            } else {
-              // Standard behavior: Restricted to Office + Direct Reports
-              const allPotentialIds = Array.from(new Set([...strictCandidateIds, ...officeCandidateIds]));
-              if (allPotentialIds.length > 0) {
-                const { data: usersData } = await supabase.from('users').select('*').in('id', allPotentialIds);
-                allPotentialUsers = usersData || [];
-              }
-            }
-
-            // ─── Filter candidates by period_collaborators (solo si hay datos asignados) ───
-            if (period && allPotentialUsers.length > 0) {
-              const { data: pcData } = await supabase
-                .from('period_collaborators')
-                .select('user_id')
-                .eq('period_id', period.id)
-                .eq('is_active', true);
-              const periodUserIds = new Set((pcData || []).map((r: any) => r.user_id));
-              if (periodUserIds.size > 0) {
-                allPotentialUsers = allPotentialUsers.filter(u => periodUserIds.has(u.id));
-              }
-              // Si period_collaborators está vacío, se muestran todos los candidatos normales
-            }
-
-            // Helper to filter users by role list
-            const filterUsersByRoles = (users: any[], targetRoles: string[], targetRoleIds: Set<string> = new Set()) => {
-              const targetRolesNormalized = new Set<string>();
-              const ids = new Set<string>(targetRoleIds);
-              const roleKeyToEntry: Record<string, any> = {};
-              (rolesData || []).forEach((r: any) => { roleKeyToEntry[normKey(r.key)] = r; });
-
-              targetRoles.forEach(k => {
-                targetRolesNormalized.add(normKey(k));
-                const entry = roleKeyToEntry[normKey(k)];
-                if (entry) {
-                  targetRolesNormalized.add(normKey(entry.label));
-                  if (entry.id) ids.add(entry.id);
-                }
-              });
-
-              // Coincide por role_id (estable) o por clave/etiqueta normalizada
-              return users.filter(u => (u.role_id && ids.has(u.role_id)) || targetRolesNormalized.has(normKey(u.role)));
-            };
-
-            // Último respaldo: usuarios del mismo campus con el rol evaluado (cuando no hay jefe directo ni oficina en común)
-            let campusUsersCache: any[] | null = null;
-            const loadCampusUsers = async () => {
-              if (campusUsersCache) return campusUsersCache;
-              const evaluatorCampus = (user as any).campus;
-              const rows: any[] = [];
-              for (let from = 0; ; from += 1000) {
-                let q = supabase.from('users').select('*').range(from, from + 999);
-                if (evaluatorCampus && evaluatorCampus !== 'Todas') q = q.eq('campus', evaluatorCampus);
-                const { data } = await q;
-                rows.push(...(data || []));
-                if (!data || data.length < 1000) break;
-              }
-              let list = rows.filter(u => u.id !== evaluatorId);
-              if (period) {
-                const { data: pc } = await supabase.from('period_collaborators').select('user_id').eq('period_id', period.id).eq('is_active', true);
-                const ids = new Set((pc || []).map((r: any) => r.user_id));
-                if (ids.size > 0) list = list.filter(u => ids.has(u.id));
-              }
-              campusUsersCache = list;
-              return list;
-            };
-
-            // for each template in tplList, resolve candidates
-            const candidatesMap: Record<string, User[]> = {};
-            const selfEvalMap: Record<string, boolean> = {};
-            const evalOthersMap: Record<string, boolean> = {};
-
-            // Create lookup map for form types to check roles
             const formTypeMap: Record<string, any> = {};
             (fts || []).forEach((ft: any) => { formTypeMap[ft.key] = ft; });
 
+            const candidatesMap: Record<string, User[]> = {};
+            const selfEvalMap: Record<string, boolean> = {};
+            const evalOthersMap: Record<string, boolean> = {};
             for (const tpl of tplList) {
-              const evaluatedRoles = relsByFormType[tpl.type] || [];
-              console.debug('[EvaluationsModule] Template:', tpl.name, 'type:', tpl.type, 'evaluatedRoles:', evaluatedRoles, 'canonicalRole:', canonicalRole);
-
-              // Determine if self-evaluation is allowed
-              let canSelf = false;
-              const ft = formTypeMap[tpl.type];
-
-              // 1. Check form_type_relations for self-evaluation (PRIORITARIO)
-              // Si existe una relación donde evaluator_role_key == evaluated_role_key == user's role
-              // entonces es autoevaluación permitida
-              if (canonicalRole) {
-                if (selfFormTypes.has(tpl.type)) {
-                  canSelf = true;
-                  console.debug('[EvaluationsModule] Self-eval ALLOWED via form_type_relations for', tpl.name);
-                }
-              }
-
-              // 2. Fallback (legacy): Direct role assignment in form_type.roles
-              // Solo aplica si el tipo NO tiene relaciones configuradas; si las tiene,
-              // la autoevaluación se controla explícitamente desde Tipos de Formularios.
-              if (!canSelf && !formTypesWithRelations.has(tpl.type) && ft && ft.roles && Array.isArray(ft.roles) && canonicalRole) {
-                if (ft.roles.includes(canonicalRole) ||
-                  ft.roles.some((r: string) => normalizeStr(r) === normalizeStr(canonicalRole))) {
-                  canSelf = true;
-                  console.debug('[EvaluationsModule] Self-eval ALLOWED via form_types.roles for', tpl.name);
-                }
-              }
-
-              selfEvalMap[tpl.id] = canSelf;
-              console.debug('[EvaluationsModule] Final canSelf for', tpl.name, ':', canSelf);
-
-              if (evaluatedRoles.length === 0) {
-                candidatesMap[tpl.id] = [];
-                evalOthersMap[tpl.id] = false;
-                continue;
-              }
-
-              // Filter strict candidates by role
-              const strictUsers = allPotentialUsers.filter(u => strictCandidateIds.includes(u.id));
-              const evaluatedRoleIds = evaluatedIdsByFormType[tpl.type] || new Set<string>();
-              const strictFiltered = filterUsersByRoles(strictUsers, evaluatedRoles, evaluatedRoleIds);
-
-              // Une TODAS las fuentes (antes era jefe directo O oficina, y un solo subordinado directo ocultaba al resto):
-              //   1) subordinados directos (de cualquier campus), 2) misma oficina, 3) mismo campus con el rol evaluado.
-              const evaluatorCampus = (user as any).campus || '';
-              const sameCampus = (cand: any) =>
-                !evaluatorCampus || evaluatorCampus === 'Todas' || (cand.campus || '').toString() === evaluatorCampus;
-              const officeUsers = allPotentialUsers.filter(u => officeCandidateIds.includes(u.id));
-              const officeFiltered = filterUsersByRoles(officeUsers, evaluatedRoles, evaluatedRoleIds).filter(sameCampus);
-              const campusFiltered = filterUsersByRoles(await loadCampusUsers(), evaluatedRoles, evaluatedRoleIds);
-
-              const merged = new Map<string, User>();
-              [...strictFiltered, ...officeFiltered, ...campusFiltered].forEach(c => {
-                if (c.id !== user.id && !merged.has(c.id)) merged.set(c.id, c);
+              const access = resolveTemplateAccess({
+                roles: rolesData as RoleRow[],
+                me: user as User,
+                formTypeRels: relsByType[tpl.type] || [],
+                pool,
+                legacyRoles: formTypeMap[tpl.type]?.roles,
               });
-              candidatesMap[tpl.id] = Array.from(merged.values());
-              console.debug(`[EvaluationsModule] Template ${tpl.name}: strict=${strictFiltered.length} office=${officeFiltered.length} campus=${campusFiltered.length} total=${merged.size}`);
-
-              // Check if there are candidates to evaluate (excluding self, which is already excluded from officeCandidates)
-              // strictCandidates might include self if I manage myself? Unlikely.
-              // But let's be safe and filter self out for evalOthersMap
-              const others = (candidatesMap[tpl.id] || []).filter(c => c.id !== user.id);
-              evalOthersMap[tpl.id] = others.length > 0;
+              candidatesMap[tpl.id] = access.candidates;
+              selfEvalMap[tpl.id] = access.canSelf;
+              evalOthersMap[tpl.id] = access.candidates.length > 0;
             }
             setEvaluationCandidatesByTemplate(candidatesMap);
             setCanSelfEval(selfEvalMap);
             setCanEvaluateOthers(evalOthersMap);
-
-            // Update diagnostics
             setDiagnostic((d: any) => ({
               ...(d || {}),
               candidatesCountByTemplate: Object.fromEntries(Object.entries(candidatesMap).map(([k, v]) => [k, (v || []).length])),
-              strictCandidatesCount: strictCandidateIds.length,
-              officeCandidatesCount: officeCandidateIds.length
+              directReportsCount: pool.managedIds.size,
             }));
-
           } catch (err) {
             console.error('Error loading candidates', err);
             setEvaluationCandidatesByTemplate({});

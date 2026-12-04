@@ -1,10 +1,11 @@
 // Emparejamiento evaluador → evaluado, único para toda la app.
 //
-// Regla: una relación de form_type_relations dice "el rol A evalúa al rol B" en un tipo de formulario.
-//   - Un usuario es evaluador de la relación si su rol coincide con A (por role_id O por clave/etiqueta normalizada).
-//   - Sus candidatos son los usuarios con rol B que sean subordinados directos suyos O estén en su campus
-//     (todos los campus si el suyo es "Todas"/vacío), restringidos a period_collaborators si el periodo los tiene.
-//   - Relación con el mismo rol en ambos lados = autoevaluación; nunca habilita evaluar a otras personas.
+// Una persona aparece como candidata a ser evaluada solo si cumple LAS DOS condiciones:
+//   1) Relación de roles: su rol es uno de los que el rol del evaluador evalúa en ese formulario (form_type_relations;
+//      el evaluador se reconoce por role_id o por clave/etiqueta normalizada).
+//   2) Relación de jefatura: el evaluador es su jefe inmediato (users.manager_id o la tabla user_managers).
+//   Si el periodo tiene personas asignadas (period_collaborators), además debe estar entre ellas.
+// Una relación con el mismo rol en ambos lados es autoevaluación; nunca habilita evaluar a otras personas.
 import { supabase, User } from './supabase';
 
 export interface RoleRow { id?: string; key: string; label?: string }
@@ -60,39 +61,23 @@ export function evaluatedMatcher(roles: RoleRow[], evalRels: RelationRow[]) {
   return (u: Pick<User, 'role' | 'role_id'>) => matches(identity, u.role_id, u.role);
 }
 
-async function pageUsers(build: (q: any) => any): Promise<User[]> {
-  const rows: User[] = [];
-  for (let from = 0; ; from += 1000) {
-    const { data, error } = await build(supabase.from('users').select('*').order('id').range(from, from + 999));
-    if (error) throw error;
-    rows.push(...((data as User[]) || []));
-    if (!data || data.length < 1000) break;
-  }
-  return rows;
-}
-
 export interface CandidatePool { users: User[]; managedIds: Set<string> }
 
-/** Reúne una sola vez el universo de candidatos del evaluador: sus subordinados directos + su campus. */
+/** Reúne una sola vez a las personas que tienen al evaluador como jefe inmediato. */
 export async function loadCandidatePool(me: User, periodId?: string | null): Promise<CandidatePool> {
   const [{ data: um }, { data: dm }] = await Promise.all([
     supabase.from('user_managers').select('user_id').eq('manager_id', me.id),
     supabase.from('users').select('id').eq('manager_id', me.id),
   ]);
-  const managedIds = new Set<string>([...(um || []).map((r: any) => r.user_id), ...(dm || []).map((r: any) => r.id)].filter(Boolean));
+  const managedIds = new Set<string>([...(um || []).map((r: any) => r.user_id), ...(dm || []).map((r: any) => r.id)].filter((id) => id && id !== me.id));
 
-  const campus = (me as any).campus as string | undefined;
-  const allCampuses = !campus || ['todas', 'todos'].includes(campus.toLowerCase());
-  const campusUsers = await pageUsers((q) => (allCampuses ? q : q.eq('campus', campus)));
-
-  const byId = new Map<string, User>(campusUsers.map((u) => [u.id, u]));
-  const missing = [...managedIds].filter((id) => !byId.has(id));
-  for (let i = 0; i < missing.length; i += 200) {
-    const { data } = await supabase.from('users').select('*').in('id', missing.slice(i, i + 200));
-    (data || []).forEach((u: any) => byId.set(u.id, u));
+  const ids = [...managedIds];
+  let users: User[] = [];
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data } = await supabase.from('users').select('*').in('id', ids.slice(i, i + 200));
+    users.push(...((data as User[]) || []));
   }
 
-  let users = [...byId.values()].filter((u) => u.id !== me.id);
   if (periodId) {
     const { data: pc } = await supabase.from('period_collaborators').select('user_id').eq('period_id', periodId).eq('is_active', true);
     const inPeriod = new Set((pc || []).map((r: any) => r.user_id));
@@ -126,7 +111,6 @@ export function resolveTemplateAccess(args: {
 
   const isTarget = evaluatedMatcher(roles, evalRels);
   const candidates = pool.users.filter((u) => isTarget(u));
-  // Subordinados directos primero, luego el resto del campus
-  candidates.sort((a, b) => Number(pool.managedIds.has(b.id)) - Number(pool.managedIds.has(a.id)) || (a.full_name || '').localeCompare(b.full_name || ''));
+  candidates.sort((a, b) => (a.full_name || '').localeCompare(b.full_name || ''));
   return { canSelf, candidates };
 }
