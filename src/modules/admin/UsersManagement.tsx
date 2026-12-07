@@ -749,6 +749,7 @@ export function UsersManagement() {
             full_name,
             email: emailToUse,
             role,
+            role_id: roles.find((r) => r.key === role)?.id ?? null,
             office_id,
             manager_id,
             campus,

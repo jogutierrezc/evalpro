@@ -227,6 +227,8 @@ export function DashboardModule() {
 
       setManagerCandidatesMap(map);
       setSelfEvalAllowedMap(selfMap);
+      // El contador debe coincidir con las tarjetas que realmente se muestran
+      setAvailableTemplatesCount(availableTemplates.filter((t) => selfMap[t.id] || map[t.id]?.length).length);
 
     })();
   }, [availableTemplates, user, activePeriod?.id]);

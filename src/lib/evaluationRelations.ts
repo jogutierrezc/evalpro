@@ -42,8 +42,17 @@ export function roleIdentity(roles: RoleRow[], refs: { id?: string | null; name?
   return { ids, keys };
 }
 
-export const userRoleIdentity = (roles: RoleRow[], u: Pick<User, 'role' | 'role_id'>) =>
-  roleIdentity(roles, [{ id: u.role_id, name: u.role }]);
+/**
+ * Identidad del rol de una persona. users.role manda: role_id puede estar desactualizado y, si se suman los dos,
+ * la persona queda con DOS roles. role_id solo se usa cuando users.role no corresponde a ningún rol conocido.
+ */
+export function userRoleIdentity(roles: RoleRow[], u: Pick<User, 'role' | 'role_id'>): RoleIdentity {
+  const name = normKey(u.role);
+  const known = name
+    ? roles.find((r) => normKey(r.key) === name) ?? roles.find((r) => normKey(r.label) === name)
+    : undefined;
+  return roleIdentity(roles, [known ? { id: known.id, name: known.key } : { id: u.role_id, name: u.role }]);
+}
 
 const matches = (identity: RoleIdentity, id?: string | null, key?: string | null) =>
   (!!id && identity.ids.has(id)) || identity.keys.has(normKey(key));
@@ -58,7 +67,10 @@ export const relationsAsEvaluator = (rels: RelationRow[], me: RoleIdentity) =>
 /** Devuelve un predicado: ¿este usuario tiene alguno de los roles evaluados por las relaciones dadas? */
 export function evaluatedMatcher(roles: RoleRow[], evalRels: RelationRow[]) {
   const identity = roleIdentity(roles, evalRels.map((r) => ({ id: r.evaluated_role_id, name: r.evaluated_role_key })));
-  return (u: Pick<User, 'role' | 'role_id'>) => matches(identity, u.role_id, u.role);
+  return (u: Pick<User, 'role' | 'role_id'>) => {
+    const theirs = userRoleIdentity(roles, u);
+    return [...theirs.ids].some((id) => identity.ids.has(id)) || [...theirs.keys].some((k) => identity.keys.has(k));
+  };
 }
 
 export interface CandidatePool { users: User[]; managedIds: Set<string> }

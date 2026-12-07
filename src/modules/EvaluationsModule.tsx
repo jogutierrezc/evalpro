@@ -297,6 +297,9 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
           // assign below once for unified flow
         }
 
+        // Formularios que se muestran en «Disponibles»
+        let visibleTemplates = tplList;
+
         // Load evaluation candidates per template based on form_type_relations where user is evaluator
         if (user && canonicalRole) {
           try {
@@ -325,6 +328,10 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
               candidatesMap[tpl.id] = access.candidates;
               selfEvalMap[tpl.id] = access.canSelf;
               evalOthersMap[tpl.id] = access.candidates.length > 0;
+            }
+            // Solo los formularios que esta persona puede diligenciar (no los que apenas la tienen como evaluada)
+            if (user.role !== 'admin') {
+              visibleTemplates = tplList.filter((t) => selfEvalMap[t.id] || evalOthersMap[t.id]);
             }
             setEvaluationCandidatesByTemplate(candidatesMap);
             setCanSelfEval(selfEvalMap);
@@ -372,6 +379,7 @@ export function EvaluationsModule({ onNavigate }: EvaluationsModuleProps) {
         });
 
         setTakenTemplatesMap(taken);
+        setAvailableSoftTemplates(visibleTemplates);
         return;
       }
 
