@@ -423,7 +423,7 @@ export function DashboardModule() {
             const userNorm = normalizeStr(roleKey);
 
             // 1) Roles directos en form_types
-            const { data: fts } = await supabase.from('form_types').select('key,roles,role_ids').in('key', allowedFormTypeKeys);
+            const { data: fts } = await supabase.from('form_types').select('key,roles').in('key', allowedFormTypeKeys);
             const allowedFromRoles = (fts || [])
               .filter((ft: any) => Array.isArray(ft.roles) && (
                 ft.roles.includes(userRoleKey) ||

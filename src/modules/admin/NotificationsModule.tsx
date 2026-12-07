@@ -194,7 +194,7 @@ export default function NotificationsModule() {
       supabase.from('offices').select('id, name'),
       supabase.from('evaluation_period_form_types').select('form_type_key').eq('period_id', activePeriod.id),
       supabase.from('form_type_relations').select('form_type_key, evaluator_role_key, evaluated_role_key'),
-      supabase.from('form_types').select('key, roles, role_ids'),
+      supabase.from('form_types').select('key, roles'),
       supabase.from('roles').select('key, label'),
       supabase.from('user_managers').select('user_id, manager_id'),
       supabase.from('period_collaborators').select('user_id').eq('period_id', activePeriod.id).eq('is_active', true),
