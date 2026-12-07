@@ -90,10 +90,19 @@ export async function loadCandidatePool(me: User, periodId?: string | null): Pro
     users.push(...((data as User[]) || []));
   }
 
-  if (periodId) {
-    const { data: pc } = await supabase.from('period_collaborators').select('user_id').eq('period_id', periodId).eq('is_active', true);
-    const inPeriod = new Set((pc || []).map((r: any) => r.user_id));
-    if (inPeriod.size > 0) users = users.filter((u) => inPeriod.has(u.id));
+  if (periodId && users.length > 0) {
+    // No traer la lista completa del periodo: la API corta cada respuesta (1000 filas) y dejaría gente por fuera.
+    const { count } = await supabase.from('period_collaborators')
+      .select('user_id', { count: 'exact', head: true }).eq('period_id', periodId).eq('is_active', true);
+    if (count) {
+      const inPeriod = new Set<string>();
+      for (let i = 0; i < ids.length; i += 200) {
+        const { data: pc } = await supabase.from('period_collaborators')
+          .select('user_id').eq('period_id', periodId).eq('is_active', true).in('user_id', ids.slice(i, i + 200));
+        (pc || []).forEach((r: any) => inPeriod.add(r.user_id));
+      }
+      users = users.filter((u) => inPeriod.has(u.id));
+    }
   }
   return { users, managedIds };
 }
