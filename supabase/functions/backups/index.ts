@@ -54,6 +54,7 @@ const PART_BYTES = 5 * 1024 * 1024;
 const KEEP = 12;
 const STALE_MS = 3 * 60 * 1000; // sin latido (cada 15 s) durante 3 min = la función murió
 const MAX_STORAGE_BYTES = Number(env('BACKUP_MAX_BYTES')) || 500 * 1024 * 1024;
+const COMPRESS = env('BACKUP_COMPRIMIR') === '1';
 const ROWS_PER_INSERT = 100;
 /** Tope de texto por INSERT: tablas con filas enormes (cuerpos de correo, adjuntos) no deben generar un solo lote de decenas de MB. */
 const MAX_INSERT_CHARS = 1_000_000;
@@ -122,7 +123,8 @@ class ZipOut {
   }
   /** Abre un archivo para escribirlo por trozos: llamar a push() y terminar con end(). */
   open(name: string, stored = false) {
-    const f = stored ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 1 });
+    // Sin comprimir por defecto: el runtime corta el worker por tiempo de CPU y la compresión era lo más caro. BACKUP_COMPRIMIR=1 la activa.
+    const f = stored || !COMPRESS ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 1 });
     this.zip.add(f);
     return { push: (b: Uint8Array) => f.push(b, false), end: () => f.push(new Uint8Array(0), true) };
   }

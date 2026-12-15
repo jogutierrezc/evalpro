@@ -52,7 +52,7 @@ function Signature({ person, signedAt, signId }: { person: Person; signedAt: str
 }
 
 interface Props {
-  acta: Pick<ActaRow, 'oficina' | 'plantilla' | 'numero' | 'fecha' | 'lugar' | 'hora_inicio' | 'hora_fin' | 'objetivo' | 'asistentes' | 'tipo' | 'seguimiento' | 'agenda' | 'desarrollo' | 'convocatoria' | 'compromisos' | 'anexo' | 'transcriptor' | 'evaluator_signed_at' | 'evaluator_sign_id' | 'evaluated_signed_at' | 'evaluated_sign_id' | 'content_hash'> & { resultados?: Resultados | null };
+  acta: Pick<ActaRow, 'oficina' | 'plantilla' | 'numero' | 'fecha' | 'lugar' | 'hora_inicio' | 'hora_fin' | 'objetivo' | 'asistentes' | 'tipo' | 'seguimiento' | 'agenda' | 'desarrollo' | 'convocatoria' | 'compromisos' | 'anexo' | 'transcriptor' | 'evaluator_signed_at' | 'evaluator_sign_id' | 'evaluated_signed_at' | 'evaluated_sign_id' | 'content_hash'> & { resultados?: Resultados | null; anulada_at?: string | null; anulada_motivo?: string | null; nota_reemplazo?: string | null };
   evaluator: Person;
   evaluated: Person;
   /** En el editor, un clic sobre el acta salta al campo. */
@@ -71,12 +71,15 @@ export function ActaPaper({ acta: a, evaluator, evaluated, onField }: Props) {
   // Los resultados de la evaluación van dentro de "IV. Desarrollo": páginas extra justo después de la primera.
   const resPages = a.resultados ? paginar(a.resultados) : [];
   const total = 3 + resPages.length;
+  const anulada = !!a.anulada_at;
   const pgCompromisos = 2 + resPages.length;
 
   return (
-    <div className="acta" data-interactive={onField ? '' : undefined} onClick={click}>
+    <div className="acta" data-interactive={onField ? '' : undefined} data-anulada={anulada ? '' : undefined} onClick={click}>
       <article className="acta-page" aria-label="Acta, página 1">
         <Header oficina={a.oficina} plantilla={a.plantilla} /><div className="pb">
+        {anulada && <div className="anulada-box"><b>ACTA ANULADA el {sello(a.anulada_at!)}.</b> Motivo: {a.anulada_motivo}. Se conserva como constancia; fue reemplazada por una nueva acta.</div>}
+        {a.nota_reemplazo && <div className="nota-reemp"><b>Nota:</b> {a.nota_reemplazo}</div>}
         <div className="info">
           <div className="a" data-f="numero"><b>No. de Acta:</b>{a.numero}</div>
           <div className="b" data-f="fecha"><b>Fecha:</b>{fechaLarga(a.fecha)}</div>

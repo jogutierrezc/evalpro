@@ -18,6 +18,8 @@ export interface FeedbackRow {
   template: string;
   score: number | null;
   acta: ActaRow | null;
+  /** Actas anuladas de esta evaluación (constancia), de la más reciente a la más antigua. */
+  anuladas: ActaRow[];
   periodId: string | null;
 }
 
@@ -99,7 +101,7 @@ export function FeedbackModule() {
 
       const evIds = list.map((e: any) => e.id);
       const tplIds = Array.from(new Set(list.map((e: any) => e.template_id)));
-      const tpl: Record<string, string> = {}; const score: Record<string, number> = {}; const actas: Record<string, ActaRow> = {};
+      const tpl: Record<string, string> = {}; const score: Record<string, number> = {}; const actas: Record<string, ActaRow> = {}; const anuladas: Record<string, ActaRow[]> = {};
       const { data: tplRows } = tplIds.length ? await supabase.from('evaluation_templates').select('id, name').in('id', tplIds) : { data: [] as any[] };
       (tplRows || []).forEach((t: any) => { tpl[t.id] = t.name; });
       for (const ids of chunk(evIds)) {
@@ -109,7 +111,11 @@ export function FeedbackModule() {
         ]);
         if (ea) throw ea;
         (res || []).forEach((r: any) => { if (r.overall_score != null) score[r.evaluation_id] = Number(r.overall_score); });
-        (ac || []).forEach((a: any) => { actas[a.evaluation_id] = normalizeActa(a); });
+        (ac || []).forEach((a: any) => {
+          const n = normalizeActa(a);
+          if (n.anulada_at) (anuladas[n.evaluation_id] ||= []).push(n); else actas[n.evaluation_id] = n;
+        });
+        Object.values(anuladas).forEach((l) => l.sort((x, y) => String(y.anulada_at).localeCompare(String(x.anulada_at))));
       }
       // Sin resultado guardado: se calcula desde las respuestas, igual que el informe individual.
       // Lotes pequeños para no chocar con el límite de filas por consulta.
@@ -126,7 +132,7 @@ export function FeedbackModule() {
 
       setRows(list.map((e: any) => ({
         evaluationId: e.id, evaluator: toPerson(e.evaluator_id), evaluated: toPerson(e.evaluated_id),
-        template: tpl[e.template_id] || 'Evaluación', score: score[e.id] ?? null, acta: actas[e.id] || null, periodId: e.period_id,
+        template: tpl[e.template_id] || 'Evaluación', score: score[e.id] ?? null, acta: actas[e.id] || null, anuladas: anuladas[e.id] || [], periodId: e.period_id,
       })).sort((a, b) => a.evaluated.nombre.localeCompare(b.evaluated.nombre, 'es')));
     } catch (e: any) {
       console.error('[Feedback] load', e);
@@ -221,9 +227,11 @@ export function FeedbackModule() {
       <ActaEditor
         row={current}
         readOnly={admin || user.id !== current.evaluator.id}
+        canAnnul={admin || user.id === current.evaluator.id}
         currentUserId={user.id}
         onBack={() => { setOpenId(null); load(); }}
         onActa={(a) => setRows((rs) => rs.map((x) => (x.evaluationId === current.evaluationId ? { ...x, acta: a } : x)))}
+        onAnulada={(old) => setRows((rs) => rs.map((x) => (x.evaluationId === current.evaluationId ? { ...x, anuladas: [old, ...x.anuladas] } : x)))}
       />
     );
   }
@@ -302,7 +310,7 @@ export function FeedbackModule() {
                     </td>
                     <td className="px-4 py-3 text-slate-700">{r.template}</td>
                     <td className="px-4 py-3 tabular-nums font-semibold text-slate-900">{r.score != null ? r.score.toFixed(1).replace('.', ',') : '-'} <span className="font-normal text-slate-400">/ 5,0</span></td>
-                    <td className="px-4 py-3"><StatePill state={st} /></td>
+                    <td className="px-4 py-3"><StatePill state={st} />{r.anuladas.length > 0 && <p className="mt-1 text-xs text-slate-500">{r.anuladas.length === 1 ? '1 acta anulada' : `${r.anuladas.length} actas anuladas`}</p>}</td>
                     <td className="px-4 py-3 text-right">
                       <div className="flex items-center justify-end gap-2">
                       <button onClick={() => exportRow(r)} disabled={exporting === r.evaluationId} className="ui-btn-secondary !px-2.5 !py-1.5" title="Exportar resultados por criterio a Excel" aria-label={`Exportar a Excel los resultados de ${r.evaluated.nombre}`}>

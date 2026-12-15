@@ -160,3 +160,14 @@
 .acta .rt .d.flat { color: #4b5563; font-weight: 600; }
 .acta .rs-note { margin: .2em 0 0; font-size: .72em; color: #475569; text-align: justify; line-height: 1.4; hyphens: auto; }
 .acta .rt .rw, .acta .rs-viz, .acta .rs-sub { break-inside: avoid; }
+
+/* Anulación: marca de agua diagonal en cada página del acta anulada y recuadros de constancia. */
+.acta[data-anulada] .acta-page { position: relative; }
+.acta[data-anulada] .acta-page::after { content: 'ANULADA'; position: absolute; left: 50%; top: 46%; transform: translate(-50%, -50%) rotate(-30deg); font-size: 9em; font-weight: 800; letter-spacing: .08em; color: rgb(185 28 28 / .14); border: .06em solid rgb(185 28 28 / .14); padding: 0 .12em; pointer-events: none; z-index: 5; white-space: nowrap; }
+.acta .anulada-box { margin-bottom: 1em; padding: .6em .8em; border: 1.5px solid #b91c1c; color: #7f1d1d; background: #fef2f2; font-size: .82em; line-height: 1.4; }
+.acta .nota-reemp { margin-bottom: 1em; padding: .5em .8em; border: 1px solid #94a3b8; background: #f8fafc; color: #334155; font-size: .8em; line-height: 1.4; text-align: justify; }
+/* Al imprimir, una sola marca fija se repite en cada hoja (si cada página tuviera la suya, se apilarían). */
+@media print {
+  .acta[data-anulada] .acta-page::after { content: none; }
+  .acta[data-anulada] .acta-page:first-child::after { content: 'ANULADA'; position: fixed; }
+}

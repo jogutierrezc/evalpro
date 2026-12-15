@@ -29,6 +29,7 @@ export function usePlanData({ admin, userId, periodId }: Args) {
       let q = supabase.from('feedback_actas')
         .select('id, evaluator_id, evaluated_id, period_id, oficina, numero, compromisos')
         .eq('period_id', periodId)
+        .is('anulada_at', null)
         .not('evaluator_signed_at', 'is', null)
         .not('evaluated_signed_at', 'is', null);
       if (!admin) q = q.eq('evaluator_id', userId);

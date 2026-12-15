@@ -76,6 +76,13 @@ export interface ActaRow {
   content_hash: string | null;
   /** Foto de los resultados por criterio (tabla y mapa de competencias del Desarrollo). null = no se incluyen. */
   resultados: Resultados | null;
+  /** Anulación (transparencia): el acta se conserva con sus firmas, marcada como anulada. */
+  anulada_at: string | null;
+  anulada_por: string | null;
+  anulada_motivo: string | null;
+  /** Acta nueva que reemplaza a una anulada, con la nota que lo deja dicho. */
+  reemplaza_a: string | null;
+  nota_reemplazo: string | null;
 }
 
 export interface Person {
@@ -103,6 +110,7 @@ export function actaState(a: ActaRow | null | undefined): ActaState {
 }
 
 export const isLocked = (a: ActaRow) => !!(a.evaluator_signed_at || a.evaluated_signed_at);
+export const isAnulada = (a: Pick<ActaRow, 'anulada_at'>) => !!a.anulada_at;
 
 /** La base devuelve time como HH:MM:SS; los inputs usan HH:MM. */
 export const hhmm = (t: string | null | undefined) => (t ? t.slice(0, 5) : '');
@@ -115,6 +123,8 @@ export function normalizeActa(raw: any): ActaRow {
     hora_fin: raw.hora_fin ? hhmm(raw.hora_fin) : null,
     compromisos: Array.isArray(raw.compromisos) ? raw.compromisos : [],
     resultados: raw.resultados && Array.isArray(raw.resultados.sections) ? raw.resultados : null,
+    anulada_at: raw.anulada_at ?? null, anulada_por: raw.anulada_por ?? null, anulada_motivo: raw.anulada_motivo ?? null,
+    reemplaza_a: raw.reemplaza_a ?? null, nota_reemplazo: raw.nota_reemplazo ?? null,
   } as ActaRow;
 }
 

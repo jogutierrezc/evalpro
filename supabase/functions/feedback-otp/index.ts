@@ -85,6 +85,7 @@ async function contentHash(a: any): Promise<string> {
 async function loadActa(id: string) {
   const { data, error } = await admin.from('feedback_actas').select('*').eq('id', id).maybeSingle();
   if (error || !data) throw new HttpError(404, 'Acta no encontrada.');
+  if (data.anulada_at) throw new HttpError(409, 'Esta acta fue anulada y se reemplazó por una nueva: ya no se puede firmar.');
   return data;
 }
 async function loadUser(id: string) {

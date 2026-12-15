@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { gsap } from 'gsap';
-import { AlertCircle, ArrowLeft, BadgeCheck, CheckCircle2, Cloud, Copy, FileDown, FileSpreadsheet, Loader2, Lock, PenLine, Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BadgeCheck, Ban, History, CheckCircle2, Cloud, Copy, FileDown, FileSpreadsheet, Loader2, Lock, PenLine, Plus, Trash2 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { ActaPaper } from './ActaPaper';
 import { ResultadosPanel } from './ResultadosPanel';
@@ -8,7 +8,7 @@ import { exportarExcel } from './resultados';
 import { SignDialog } from './SignDialog';
 import { StatePill } from './FeedbackModule';
 import type { FeedbackRow } from './FeedbackModule';
-import { ActaRow, PLANTILLAS, Plantilla, TOTAL_CHECKS, actaState, faltantes, isLocked, newId, shortName, startsWithVerb } from './types';
+import { ActaRow, PLANTILLAS, Plantilla, TOTAL_CHECKS, actaState, faltantes, isLocked, newId, normalizeActa, plantillaDeCampus, sello, shortName, startsWithVerb } from './types';
 
 const CONTENT_FIELDS = ['oficina', 'plantilla', 'numero', 'fecha', 'lugar', 'hora_inicio', 'hora_fin', 'objetivo', 'asistentes', 'tipo', 'seguimiento', 'agenda', 'desarrollo', 'convocatoria', 'compromisos', 'anexo', 'transcriptor', 'resultados'] as const;
 const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -47,11 +47,15 @@ interface Props {
   row: FeedbackRow;
   readOnly: boolean;
   currentUserId: string;
+  /** Puede anular el acta: la persona evaluadora o un administrador. */
+  canAnnul?: boolean;
   onBack: () => void;
   onActa: (a: ActaRow) => void;
+  /** Avisa que el acta quedó anulada (el acta nueva llega por onActa). */
+  onAnulada?: (anulada: ActaRow) => void;
 }
 
-export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Props) {
+export function ActaEditor({ row, readOnly, currentUserId, canAnnul = false, onBack, onActa, onAnulada }: Props) {
   const [a, setA] = useState<ActaRow>(row.acta!);
   const [save, setSave] = useState<'saved' | 'saving' | 'error'>('saved');
   const [pane, setPane] = useState<'form' | 'preview'>('form');
@@ -61,9 +65,15 @@ export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Pro
   const [copied, setCopied] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  // Anulación: motivo obligatorio y, si el acta usa el formato de otro campus, la plantilla con que se rehace.
+  const [annul, setAnnul] = useState<{ motivo: string; plantilla: Plantilla | null } | null>(null);
+  const [annulBusy, setAnnulBusy] = useState(false);
+  const [annulError, setAnnulError] = useState<string | null>(null);
+  const [campusPl, setCampusPl] = useState<Plantilla | null>(null);
   const dirty = useRef(false);
   const timer = useRef<number>();
   const root = useRef<HTMLDivElement>(null);
+  const aRef = useRef(a); aRef.current = a;
 
   const locked = isLocked(a);
   const full = !!(a.evaluator_signed_at && a.evaluated_signed_at);
@@ -128,6 +138,37 @@ export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Pro
     });
   };
 
+  // Formato que corresponde al campus de la persona evaluadora (para detectar actas hechas con el formato de Bucaramanga).
+  useEffect(() => {
+    let alive = true;
+    supabase.from('users').select('campus').eq('id', row.evaluator.id).maybeSingle().then(({ data }) => {
+      if (alive && data) setCampusPl(plantillaDeCampus((data as any).campus));
+    });
+    return () => { alive = false; };
+  }, [row.evaluator.id]);
+
+  const formatoDistinto = campusPl && campusPl !== a.plantilla ? campusPl : null;
+
+  const anular = async () => {
+    if (!annul || annulBusy) return;
+    setAnnulBusy(true); setAnnulError(null);
+    const { data: newId_, error } = await supabase.rpc('feedback_anular', {
+      p_acta: a.id, p_user: currentUserId, p_motivo: annul.motivo.trim(), p_plantilla: annul.plantilla,
+    });
+    if (error || !newId_) { setAnnulError(error?.message || 'No se pudo anular el acta.'); setAnnulBusy(false); return; }
+    const [{ data: nueva }, { data: vieja }] = await Promise.all([
+      supabase.from('feedback_actas').select('*').eq('id', newId_ as string).single(),
+      supabase.from('feedback_actas').select('*').eq('id', a.id).single(),
+    ]);
+    setAnnulBusy(false);
+    if (!nueva) { setAnnulError('El acta se anuló, pero no se pudo abrir la nueva. Vuelve al listado.'); return; }
+    if (vieja) onAnulada?.(normalizeActa(vieja));
+    const n = normalizeActa(nueva);
+    dirty.current = false; setSave('saved');
+    setA(n); aRef.current = n; onActa(n);
+    setAnnul(null);
+  };
+
   const reopen = async () => {
     setReopenError(null);
     const { error } = await supabase.rpc('feedback_reopen', { p_acta: a.id, p_user: currentUserId });
@@ -137,7 +178,6 @@ export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Pro
     setConfirmReopen(false);
   };
 
-  const aRef = useRef(a); aRef.current = a;
   const onActaRef = useRef(onActa); onActaRef.current = onActa;
   const refreshFromServer = useCallback((p: Partial<ActaRow>) => {
     const n = { ...aRef.current, ...p };
@@ -201,6 +241,57 @@ export function ActaEditor({ row, readOnly, currentUserId, onBack, onActa }: Pro
               <button onClick={() => setConfirmReopen(false)} className="rounded-md border border-amber-700/40 px-3 py-1 font-semibold">Cancelar</button>
             </span>
           )}
+        </div>
+      )}
+      {a.nota_reemplazo && (
+        <div data-enter className="flex items-start gap-2 rounded-md border border-slate-300 bg-slate-50 px-3 py-2.5 text-sm text-slate-700"><History className="mt-0.5 h-4 w-4 shrink-0" /><span>{a.nota_reemplazo} Esta acta debe firmarse de nuevo.</span></div>
+      )}
+      {formatoDistinto && !readOnly && !locked && (
+        <div data-enter className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md bg-blue-50 px-3 py-2.5 text-sm text-blue-900">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span className="flex-1">Esta acta usa el formato de {PLANTILLAS[a.plantilla].campus}, pero el campus de la persona evaluadora es {PLANTILLAS[formatoDistinto].campus}.</span>
+          <button onClick={() => edit({ plantilla: formatoDistinto })} className="rounded-md bg-blue-800 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-900">Usar el formato de {PLANTILLAS[formatoDistinto].campus}</button>
+        </div>
+      )}
+      {formatoDistinto && canAnnul && locked && !annul && (
+        <div data-enter className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-md bg-blue-50 px-3 py-2.5 text-sm text-blue-900">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span className="flex-1">Esta acta firmada usa el formato de {PLANTILLAS[a.plantilla].campus} ({PLANTILLAS[a.plantilla].codigo}), pero corresponde el de {PLANTILLAS[formatoDistinto].campus} ({PLANTILLAS[formatoDistinto].codigo}).</span>
+          <button onClick={() => setAnnul({ plantilla: formatoDistinto, motivo: `Acta elaborada con el formato de ${PLANTILLAS[a.plantilla].campus} (${PLANTILLAS[a.plantilla].codigo}); corresponde el formato de ${PLANTILLAS[formatoDistinto].campus} (${PLANTILLAS[formatoDistinto].codigo}).` })} className="rounded-md bg-blue-800 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-900">Anular y rehacer con el formato de {PLANTILLAS[formatoDistinto].campus}</button>
+        </div>
+      )}
+      {canAnnul && locked && !annul && (
+        <div className="flex justify-end"><button onClick={() => setAnnul({ motivo: '', plantilla: null })} className="inline-flex items-center gap-1.5 rounded-md border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50"><Ban className="h-3.5 w-3.5" /> Anular acta</button></div>
+      )}
+      {annul && (
+        <div data-enter role="group" aria-label="Anular acta" className="grid gap-3 rounded-md border border-red-200 bg-red-50 px-4 py-3.5 text-sm text-red-900">
+          <p className="flex items-center gap-2 font-semibold"><Ban className="h-4 w-4" /> Anular el acta No. {a.numero || 's/n'}</p>
+          <p className="text-[13px] leading-relaxed">El acta se conserva con sus firmas, marcada como <b>anulada</b>, con tu nombre, la fecha y el motivo. Se crea una acta nueva con el mismo contenido{annul.plantilla ? <> en el formato de <b>{PLANTILLAS[annul.plantilla].campus}</b></> : null}, sin firmas: habrá que completarla y recoger las firmas de nuevo. La nueva acta dirá que reemplaza a esta.</p>
+          <label htmlFor="fb-motivo" className="grid gap-1.5 text-[13px] font-medium">Motivo de la anulación (queda como constancia)
+            <textarea id="fb-motivo" rows={3} value={annul.motivo} onChange={(e) => setAnnul({ ...annul, motivo: e.target.value })} className="ui-input resize-y bg-white font-normal text-slate-900" placeholder="Ej. Error en las fechas de los compromisos." />
+          </label>
+          {annulError && <p role="alert" className="text-[13px] font-medium text-red-800">{annulError}</p>}
+          <div className="flex flex-wrap gap-2">
+            <button onClick={anular} disabled={annulBusy || annul.motivo.trim().length < 10} className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50">{annulBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Anular y crear el acta nueva</button>
+            <button onClick={() => { setAnnul(null); setAnnulError(null); }} disabled={annulBusy} className="rounded-md border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800">Cancelar</button>
+            <span className="self-center text-xs text-red-800/80">{annul.motivo.trim().length < 10 ? 'Mínimo 10 caracteres.' : ''}</span>
+          </div>
+        </div>
+      )}
+      {row.anuladas.length > 0 && (
+        <div data-enter className="rounded-md border border-slate-200 bg-white px-4 py-3 text-sm">
+          <p className="mb-2 flex items-center gap-2 font-semibold text-slate-900"><History className="h-4 w-4 text-slate-500" /> Actas anuladas de esta evaluación</p>
+          <ul className="grid gap-2">
+            {row.anuladas.map((x) => (
+              <li key={x.id} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 border-t border-slate-100 pt-2 first:border-0 first:pt-0">
+                <div className="min-w-0 flex-1 text-[13px] text-slate-700">
+                  <p><b>No. {x.numero || 's/n'}</b> · formato {PLANTILLAS[x.plantilla].campus} · anulada el {x.anulada_at ? sello(x.anulada_at) : ''}</p>
+                  <p className="text-slate-500">Motivo: {x.anulada_motivo}</p>
+                </div>
+                <a href={`${import.meta.env.BASE_URL}?module=acta-print&id=${x.id}`} target="_blank" rel="noopener noreferrer" className="text-xs font-semibold text-blue-700 hover:underline">Ver acta anulada</a>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
       {exportError && <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">{exportError}</div>}
