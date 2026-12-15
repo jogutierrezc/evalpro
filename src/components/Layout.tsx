@@ -50,10 +50,12 @@ export function Layout({ children, activeModule, onModuleChange }: LayoutProps) 
   const isAdmin = isAdminKey(user?.role);
 
   // Items ocultos para admin
-  const hiddenForAdmin = new Set(['my-collaborators', 'evaluations', 'guide', 'self-report']);
+  const hiddenForAdmin = new Set(['my-collaborators', 'guide', 'self-report']);
 
   const filteredMenuItems = menuItems.filter(item => {
     if (isAdmin && hiddenForAdmin.has(item.id)) return false;
+    // «Evaluaciones» (lista de gestión) solo para administradores: el resto inicia sus exámenes desde el Dashboard.
+    if (item.id === 'evaluations') return isAdmin;
     if (item.id === 'my-self-evaluations') return !isAdmin && (configured ? can(item.id) : selfOnly);
     // Rol sin configurar: reglas anteriores (quien evalúa a otras personas ve Retroalimentación y Plan de Mejora).
     if (!configured && !isAdmin) {

@@ -55,9 +55,10 @@ const normalizeCampus = (campus: string | null | undefined) => {
   return campus;
 };
 
-const roundExportValue = (value: number | null | undefined): number | null => {
+const roundExportValue = (value: number | null | undefined, decimals = 1): number | null => {
   if (value === null || value === undefined || Number.isNaN(value)) return null;
-  return Math.round(value * 10) / 10;
+  const f = 10 ** decimals;
+  return Math.round(value * f) / f;
 };
 
 // Clasifica el tipo VAF usando los mismos patrones que VafAnalyticsModule (getType)
@@ -83,6 +84,8 @@ async function generateStyledExcel(
     headers: string[];
     rows: any[][];
     scoreColumns: number[]; // índices 0-based de columnas que contienen notas
+    numFmt?: string; // formato de las notas (por defecto 0.0)
+    notes?: boolean; // hoja de texto libre (sin colores ni ancho automático estrecho)
   }>
 ) {
   const workbook = new ExcelJS.Workbook();
@@ -120,7 +123,7 @@ async function generateStyledExcel(
             cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: `FF${c.fill}` } };
             cell.font = { bold: true, color: { argb: `FF${c.font}` } };
             cell.alignment = { horizontal: 'center', vertical: 'middle' };
-            cell.numFmt = '0.0';
+            cell.numFmt = def.numFmt ?? '0.0';
           }
         }
       });
@@ -160,6 +163,8 @@ export default function ExportModule() {
   const [filterTemplate, setFilterTemplate] = useState('all');
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState('');
+  // Peso (%) de la evaluación de la Dra. Gloria Osorio en el consolidado VAF; el resto de evaluadores comparte el complemento.
+  const [gloriaWeight, setGloriaWeight] = useState(60);
 
 
   
@@ -232,7 +237,7 @@ export default function ExportModule() {
   };
 
 
-  const fetchDetailedData = async (targetCampus: string, targetOffice: string, targetTemplate: string) => {
+  const fetchDetailedData = async (targetCampus: string, targetOffice: string, targetTemplate: string, precision = 1) => {
     const allDetailedResults: EvaluationDetail[] = [];
     const pageSize = 1000;
     let page = 0;
@@ -421,7 +426,7 @@ export default function ExportModule() {
           return {
             sectionId: s.id,
             sectionName: s.name || s.title || `Sección ${s.id}`,
-            avg: avg !== null ? roundExportValue(avg) : null,
+            avg: avg !== null ? roundExportValue(avg, precision) : null,
             weight: ratingQuestions.length,
             questions: []
           };
@@ -449,7 +454,7 @@ export default function ExportModule() {
         templateId: evalItem.template_id,
         templateName: evalItem.template?.name || 'N/A',
         sectionsSummary,
-        avgScore: roundExportValue(globalScore),
+        avgScore: roundExportValue(globalScore, precision),
         status: evalItem.status
       });
     });
@@ -1016,6 +1021,146 @@ export default function ExportModule() {
     }
   };
 
+
+  // ─── Informe de desempeño por competencia: una hoja por tipo de formulario + consolidado VAF ponderado ───
+  const handleExportCompetencias = async () => {
+    if (loading || isExporting) return;
+    if (selectedPeriodId === 'all') {
+      alert('Selecciona un periodo concreto: el informe por competencia no mezcla periodos.');
+      return;
+    }
+    try {
+      setIsExporting(true);
+      const data = await fetchDetailedData('all', 'all', 'all', 2);
+      if (data.length === 0) {
+        alert('No hay evaluaciones completadas en el periodo seleccionado.');
+        return;
+      }
+      setExportProgress(`Armando el informe con ${data.length} evaluaciones...`);
+
+      const normKey = (t: string) => t.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const isGloria = (name: string) => { const n = normKey(name); return n.includes('gloria') && n.includes('osorio'); };
+      const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+      // 1. Una hoja por tipo de formulario (nombre de la plantilla), como el archivo de resultados nacionales.
+      const byTemplate = new Map<string, EvaluationDetail[]>();
+      data.forEach((r) => {
+        if (!byTemplate.has(r.templateName)) byTemplate.set(r.templateName, []);
+        byTemplate.get(r.templateName)!.push(r);
+      });
+
+      const usedNames = new Set<string>();
+      const sheetName = (raw: string) => {
+        const base = (raw.replace(/[\[\]:*?\/\\]/g, ' ').replace(/\s+/g, ' ').trim() || 'Hoja').slice(0, 31);
+        let name = base; let i = 2;
+        while (usedNames.has(name.toLowerCase())) { const suf = ` ${i++}`; name = base.slice(0, 31 - suf.length) + suf; }
+        usedNames.add(name.toLowerCase());
+        return name;
+      };
+
+      const sheets: Parameters<typeof generateStyledExcel>[1] = [];
+      Array.from(byTemplate.entries()).sort((a, b) => a[0].localeCompare(b[0])).forEach(([tpl, rowsT]) => {
+        const comps: string[] = [];
+        rowsT.forEach((r) => r.sectionsSummary.forEach((s) => { if (!comps.includes(s.sectionName)) comps.push(s.sectionName); }));
+        const hasEvaluator = rowsT.some((r) => r.evaluatorId !== r.evaluatedId);
+        const sorted = [...rowsT].sort((a, b) => a.evaluatedName.localeCompare(b.evaluatedName) || a.evaluatorName.localeCompare(b.evaluatorName));
+        const rows = sorted.map((r) => {
+          const m = new Map(r.sectionsSummary.map((s) => [s.sectionName, s.avg]));
+          return [
+            r.evaluatedName.trim(), r.evaluatedOffice, r.evaluatedCampus, r.evaluatedRole,
+            ...comps.map((c) => m.get(c) ?? ''),
+            r.avgScore ?? '',
+            ...(hasEvaluator ? [r.evaluatorId === r.evaluatedId ? '' : r.evaluatorName.trim()] : []),
+          ];
+        });
+        sheets.push({
+          name: sheetName(tpl),
+          headers: ['Nombre del Colaborador', 'Oficina', 'Campus', 'Cargo', ...comps, 'Nota global', ...(hasEvaluator ? ['Evaluador'] : [])],
+          rows,
+          scoreColumns: Array.from({ length: comps.length + 1 }, (_, i) => 4 + i),
+          numFmt: '0.00',
+        });
+      });
+
+      // 2. Consolidado VAF: por persona, promedio ponderado por competencia dando prioridad a la Dra. Gloria Osorio.
+      const wG = Math.min(100, Math.max(0, gloriaWeight)) / 100;
+      const vafEvals = data.filter((r) => /vaf/i.test(r.templateName) && r.evaluatorId !== r.evaluatedId);
+      if (vafEvals.length > 0) {
+        const compLabels = new Map<string, string>();
+        const people = new Map<string, { r: EvaluationDetail; evs: { gloria: boolean; avg: number | null; comp: Map<string, number> }[] }>();
+        vafEvals.forEach((r) => {
+          if (!people.has(r.evaluatedId)) people.set(r.evaluatedId, { r, evs: [] });
+          const comp = new Map<string, number>();
+          r.sectionsSummary.forEach((s) => {
+            if (s.avg === null || s.avg <= 0) return;
+            const k = normKey(s.sectionName);
+            if (!compLabels.has(k)) compLabels.set(k, s.sectionName);
+            comp.set(k, s.avg);
+          });
+          people.get(r.evaluatedId)!.evs.push({ gloria: isGloria(r.evaluatorName), avg: r.avgScore && r.avgScore > 0 ? r.avgScore : null, comp });
+        });
+        const compKeys = Array.from(compLabels.keys());
+
+        // Gloria pesa wG; los demás evaluadores comparten 1 - wG. Si solo hay un grupo, su promedio simple.
+        const weigh = (g: number[], o: number[]): number | null => {
+          if (g.length && o.length) return wG * avg(g) + (1 - wG) * avg(o);
+          if (g.length) return avg(g);
+          if (o.length) return avg(o);
+          return null;
+        };
+        const r2 = (v: number | null) => (v === null ? '' : roundExportValue(v, 2) ?? '');
+
+        const rows = Array.from(people.values()).sort((a, b) => a.r.evaluatedName.localeCompare(b.r.evaluatedName)).map(({ r, evs }) => {
+          const pick = (get: (e: typeof evs[number]) => number | null | undefined) => {
+            const g = evs.filter((e) => e.gloria).map(get).filter((v): v is number => typeof v === 'number');
+            const o = evs.filter((e) => !e.gloria).map(get).filter((v): v is number => typeof v === 'number');
+            return { g, o };
+          };
+          const comps = compKeys.map((k) => { const { g, o } = pick((e) => e.comp.get(k)); return r2(weigh(g, o)); });
+          const tot = pick((e) => e.avg);
+          return [
+            r.evaluatedName.trim(), r.evaluatedOffice, r.evaluatedCampus, r.evaluatedRole,
+            ...comps,
+            r2(weigh(tot.g, tot.o)),
+            tot.g.length ? r2(avg(tot.g)) : '',
+            tot.o.length ? r2(avg(tot.o)) : '',
+            evs.length,
+          ];
+        });
+        sheets.push({
+          name: sheetName('CONSOLIDADO VAF'),
+          headers: ['Nombre del Colaborador', 'Oficina', 'Campus', 'Cargo', ...compKeys.map((k) => compLabels.get(k)!), 'Nota global ponderada', 'Nota Dra. Gloria Osorio', 'Nota demás evaluadores', 'N.º evaluaciones'],
+          rows,
+          scoreColumns: Array.from({ length: compKeys.length + 3 }, (_, i) => 4 + i),
+          numFmt: '0.00',
+        });
+      }
+
+      // 3. Hoja de método, para que cualquiera pueda reproducir el cálculo.
+      const periodName = periods.find((p) => p.id === selectedPeriodId);
+      sheets.push({
+        name: sheetName('METODOLOGIA'),
+        headers: ['Método de cálculo'],
+        rows: [
+          [`Periodo: ${periodName ? periodLabel(periodName) : selectedPeriodId}. Solo evaluaciones completadas.`],
+          ['Hojas por tipo de formulario: una fila por evaluación; cada competencia es el promedio de sus preguntas de calificación y la nota global es el promedio de las competencias.'],
+          ['CONSOLIDADO VAF: reúne las evaluaciones de formularios VAF recibidas por cada persona (se excluyen las autoevaluaciones).'],
+          [`Ponderación: la evaluación de la Dra. Gloria Osorio pesa ${Math.round(wG * 100)} % y el resto de evaluadores comparte el ${Math.round((1 - wG) * 100)} % restante en partes iguales.`],
+          ['Si una persona solo tiene evaluaciones de uno de los dos grupos, se usa el promedio simple de ese grupo. Cada competencia se pondera por separado con las evaluaciones que la contienen.'],
+        ],
+        scoreColumns: [],
+      });
+
+      await generateStyledExcel(`resultados_desempeno_por_competencia${periodName ? '_' + periodLabel(periodName).replace(/[^\p{L}\p{N}]+/gu, '_') : ''}.xlsx`, sheets);
+    } catch (err) {
+      console.error('Error exporting competencias', err);
+      alert('Error al generar el informe por competencia.');
+    } finally {
+      setIsExporting(false);
+      setExportProgress('');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
@@ -1025,6 +1170,15 @@ export default function ExportModule() {
             <p className="text-gray-600">Exporta evaluaciones a Excel por campus, oficina y tipo de evaluación.</p>
           </div>
           <div className="flex gap-3">
+            <button
+              onClick={handleExportCompetencias}
+              disabled={loading || isExporting}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 text-white font-medium disabled:opacity-50 disabled:cursor-not-allowed shadow-sm hover:bg-slate-800 transition-colors"
+              title="Un solo Excel: una hoja por tipo de formulario con resultados por competencia y un consolidado VAF ponderado"
+            >
+              <Download className="w-4 h-4" />
+              Informe por competencia
+            </button>
             <button
               onClick={handleExportVafComputed}
               disabled={loading || isExporting}
@@ -1147,6 +1301,20 @@ export default function ExportModule() {
               ))}
             </select>
           </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg bg-slate-50 border border-gray-200 px-4 py-3 text-sm text-gray-700">
+          <span className="font-medium">Informe por competencia · consolidado VAF:</span>
+          <label className="inline-flex items-center gap-2">
+            peso de la Dra. Gloria Osorio
+            <input
+              type="number" min={0} max={100} value={gloriaWeight}
+              onChange={(e) => setGloriaWeight(Number(e.target.value))}
+              className="w-16 border border-gray-300 rounded-md px-2 py-1 text-sm"
+            />
+            %
+          </label>
+          <span className="text-gray-500">El resto de evaluadores comparte el {100 - Math.min(100, Math.max(0, gloriaWeight))} %. Usa el periodo seleccionado arriba.</span>
         </div>
 
         <div className="mt-4 text-sm text-gray-600">

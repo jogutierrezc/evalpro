@@ -17,7 +17,7 @@ export interface ModuleDef {
 
 export const MODULES: ModuleDef[] = [
   { id: 'dashboard', label: 'Dashboard', description: 'Panel de inicio con sus exámenes disponibles.', legacyRoles: ['*'], locked: true },
-  { id: 'evaluations', label: 'Evaluaciones', description: 'Lista y resolución de evaluaciones.', legacyRoles: ['*'], locked: true },
+  { id: 'evaluations', label: 'Evaluaciones', description: 'Gestión de evaluaciones. Los demás roles inician sus exámenes desde el Dashboard.', legacyRoles: ['admin'], adminOnly: true },
   { id: 'guide', label: 'Ayuda', description: 'Guía de usuario.', legacyRoles: ['*'], locked: true },
   { id: 'feedback', label: 'Retroalimentación', description: 'Actas de retroalimentación con el equipo evaluado.', legacyRoles: ['*'] },
   { id: 'plan-mejora', label: 'Plan de Mejora', description: 'Planes de mejora derivados de la evaluación.', legacyRoles: ['*'] },

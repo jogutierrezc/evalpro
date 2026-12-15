@@ -3,7 +3,7 @@ import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { LoginPage } from './components/LoginPage';
 import { Layout } from './components/Layout';
 import { DashboardModule } from './modules/DashboardModule';
-import { isSystemsKey, useModuleAccess } from './lib/permissions';
+import { isAdminKey, isSystemsKey, useModuleAccess } from './lib/permissions';
 
 // Módulos pesados cargados bajo demanda: reducen el bundle inicial (antes ~3.4 MB en un solo chunk).
 const AdminModule = lazy(() => import('./modules/AdminModule').then((m) => ({ default: m.AdminModule })));
@@ -141,7 +141,7 @@ function AppContent() {
     <Layout activeModule={activeModule} onModuleChange={setActiveModule}>
       <Suspense fallback={<ModuleFallback />}>
         {activeModule === 'dashboard' && <DashboardModule />}
-        {activeModule === 'evaluations' && (
+        {activeModule === 'evaluations' && isAdminKey(user.role) && (
           // show admin/manager view when role is admin or manager-like
           (user && (() => {
             const lower = (user.role || '').toString().toLowerCase();
