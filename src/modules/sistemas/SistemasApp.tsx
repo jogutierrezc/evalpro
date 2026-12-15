@@ -3,7 +3,7 @@ import gsap from 'gsap';
 import { AlertTriangle, CheckCircle2, DatabaseBackup, Download, Loader2, LogOut } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 import {
-  Copia, Listado, Progreso, crearCopia, descargarCopia, fmtBytes, fmtFecha, fmtFechaCorta, fmtHora, fmtNum, listarCopias,
+  Copia, Listado, Progreso, crearCopia, descargarCopia, detenerCopia, fmtBytes, fmtFecha, fmtFechaCorta, fmtHora, fmtNum, listarCopias,
 } from './api';
 import './sistemas.css';
 
@@ -88,6 +88,13 @@ export function SistemasApp() {
     try { await crearCopia(); await load(); }
     catch (e: any) { setError(e?.message || 'No se pudo iniciar la copia.'); await load(); }
     finally { setCreating(false); }
+  }
+
+  async function detener() {
+    if (!window.confirm('¿Detener la copia en curso? Quedará marcada con error y podrás iniciar otra.')) return;
+    setError(null);
+    try { await detenerCopia(); } catch (e: any) { setError(e?.message || 'No se pudo detener la copia.'); }
+    await load();
   }
 
   async function bajar(c: Copia) {
@@ -205,6 +212,7 @@ export function SistemasApp() {
                     );
                   })}
                 </ol>
+                <button type="button" onClick={detener} className="sis-btn sis-btn-quiet" style={{ marginTop: 12 }}>Detener copia</button>
                 {enCurso.progreso.actual && enCurso.progreso.fase !== 'guardando' && <p className="sis-now" title={enCurso.progreso.actual}>{enCurso.progreso.actual}</p>}
               </section>
             )}

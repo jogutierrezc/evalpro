@@ -2,6 +2,7 @@
 //
 // Acciones (POST JSON, campo "action"), con la sesión (JWT) de una persona con rol «sistemas»:
 //   list      -> copias registradas, próxima copia automática y política de retención
+//   cancel    -> detiene una copia colgada
 //   create    -> inicia una copia manual (responde al instante; la copia sigue en segundo plano)
 //   download  { id } -> URL firmadas (15 min) de las partes del .zip, con tamaño y huella SHA-256
 // Programada: { action: "cron" } con la cabecera x-cron-secret = BACKUP_CRON_SECRET (la dispara pg_cron, ver
@@ -50,7 +51,7 @@ const publicStorageUrl = (u?: string | null) => { if (!u) return null; const i =
 const BUCKET = 'backups';
 const PART_BYTES = 20 * 1024 * 1024;
 const KEEP = 12;
-const STALE_MS = 45 * 60 * 1000;
+const STALE_MS = 3 * 60 * 1000; // sin latido (cada 15 s) durante 3 min = la función murió
 const MAX_STORAGE_BYTES = Number(env('BACKUP_MAX_BYTES')) || 500 * 1024 * 1024;
 const ROWS_PER_INSERT = 200;
 /** Ya comprimidos: se guardan tal cual en el .zip. */
@@ -158,7 +159,7 @@ class ZipOut {
 
 /* ---------- copia ---------- */
 
-interface Progress { fase: string; tablas_total?: number; tablas_hechas?: number; filas?: number; archivos_total?: number; archivos_hechos?: number; actual?: string }
+interface Progress { fase: string; tablas_total?: number; tablas_hechas?: number; filas?: number; archivos_total?: number; archivos_hechos?: number; actual?: string; latido?: number }
 
 async function setProgress(id: string, p: Progress) {
   await admin.from('system_backups').update({ progreso: p }).eq('id', id);
@@ -175,7 +176,7 @@ async function dumpTable(sql: ReturnType<typeof postgres>, zip: ZipOut, schema: 
   const enc = (s: string) => out.push(strToU8(s));
   enc(`-- ${schema}.${table}. Restaurar con session_replication_role = replica para no depender del orden de las llaves foráneas.\nset session_replication_role = replica;\n`);
   let total = 0;
-  await sql.unsafe(`select to_jsonb(t)::text as j from ${full} t`).cursor(ROWS_PER_INSERT, (rows: { j: string }[]) => {
+  await sql.unsafe(`select to_jsonb(t)::text as j from ${full} t`).cursor(ROWS_PER_INSERT, async (rows: { j: string }[]) => {
     const body = `[${rows.map((r) => r.j).join(',')}]`;
     let tag = 'bk';
     while (body.includes(`$${tag}$`)) tag += 'x';
@@ -196,11 +197,15 @@ async function runBackup(id: string, tipo: string) {
   const prefix = `${when.y}/${when.m}/evalpro-${when.y}-${when.m}-${when.d}-${when.h}${when.min}-${id.slice(0, 8)}.zip`;
   const zip = new ZipOut(prefix);
   let lastWrite = 0;
+  let last: Progress = { fase: 'iniciando' };
   const progress = async (p: Progress, force = false) => {
+    last = p;
     if (!force && Date.now() - lastWrite < 1500) return;
     lastWrite = Date.now();
-    await setProgress(id, p);
+    await setProgress(id, { ...p, latido: Date.now() });
   };
+  // Latido: si la función muere (memoria o tiempo), el latido se detiene y la copia se declara interrumpida en pocos minutos.
+  const heartbeat = setInterval(() => { setProgress(id, { ...last, latido: Date.now() }).catch(() => {}); }, 15000);
 
   try {
     /* 1. Base de datos */
@@ -288,6 +293,7 @@ async function runBackup(id: string, tipo: string) {
       estado: 'error', terminado_en: new Date().toISOString(), error: String((e as Error)?.message ?? e).slice(0, 600),
     }).eq('id', id);
   } finally {
+    clearInterval(heartbeat);
     await sql.end({ timeout: 5 }).catch(() => {});
   }
 }
@@ -306,11 +312,28 @@ async function retention(tipo: string) {
 
 /* ---------- acciones ---------- */
 
+/** Declara «interrumpida» toda copia en curso sin latido reciente (la función murió) y deja dicho en qué paso se quedó. */
 async function sweepStale() {
-  await admin.from('system_backups').update({
-    estado: 'error', terminado_en: new Date().toISOString(),
-    error: 'Interrumpida: la función se detuvo antes de terminar (tiempo máximo o reinicio del contenedor).',
-  }).eq('estado', 'en_curso').lt('iniciado_en', new Date(Date.now() - STALE_MS).toISOString());
+  const { data } = await admin.from('system_backups').select('id, iniciado_en, progreso').eq('estado', 'en_curso');
+  for (const b of data ?? []) {
+    const p = (b.progreso ?? {}) as Progress;
+    const vivo = p.latido ?? new Date(b.iniciado_en).getTime();
+    if (Date.now() - vivo < STALE_MS) continue;
+    const donde = [p.fase, p.actual].filter(Boolean).join(' · ');
+    await admin.from('system_backups').update({
+      estado: 'error', terminado_en: new Date().toISOString(),
+      error: `Interrumpida: la función dejó de responder${donde ? ` (último paso: ${donde.slice(0, 200)})` : ''}. Suele ser el límite de memoria o de tiempo del contenedor de funciones.`,
+    }).eq('id', b.id).eq('estado', 'en_curso');
+  }
+}
+
+/** Detiene a mano una copia en curso (por si quedó colgada). */
+async function cancel(actor: string) {
+  const { data } = await admin.from('system_backups').update({
+    estado: 'error', terminado_en: new Date().toISOString(), error: 'Detenida manualmente.',
+  }).eq('estado', 'en_curso').select('id');
+  for (const b of data ?? []) await logEvent(b.id, 'detener', actor);
+  return { detenidas: data?.length ?? 0 };
 }
 
 async function start(tipo: 'mensual' | 'manual', actor: string | null) {
@@ -369,6 +392,7 @@ serve(async (req) => {
     const actor = await requireSistemas(req);
     if (action === 'list') return json(await list());
     if (action === 'create') return json(await start('manual', actor));
+    if (action === 'cancel') return json(await cancel(actor));
     if (action === 'download') return json(await download(actor, String(body.id ?? '')));
     throw new HttpError(400, 'Acción desconocida.');
   } catch (e) {

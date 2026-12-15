@@ -11,6 +11,7 @@ export interface Progreso {
   archivos_hechos?: number;
   actual?: string;
   segundos?: number;
+  latido?: number;
 }
 
 export interface Copia {
@@ -45,6 +46,7 @@ async function call<T>(body: Record<string, unknown>): Promise<T> {
 }
 
 export const listarCopias = () => call<Listado>({ action: 'list' });
+export const detenerCopia = () => call<{ detenidas: number }>({ action: 'cancel' });
 export const crearCopia = () => call<{ id?: string; skipped?: boolean }>({ action: 'create' });
 
 interface Descarga { nombre: string; bytes: number; sha256: string | null; urls: string[] }
