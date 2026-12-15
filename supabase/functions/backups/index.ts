@@ -3,7 +3,7 @@
 // Acciones (POST JSON, campo "action"), con la sesión (JWT) de una persona con rol «sistemas»:
 //   list      -> copias registradas, próxima copia automática y política de retención
 //   cancel    -> detiene una copia colgada
-//   create    -> inicia una copia manual (responde al instante; la copia sigue en segundo plano)
+//   create    -> inicia una copia manual (responde cuando la copia termina; el portal no espera y consulta el avance con list)
 //   download  { id } -> URL firmadas (15 min) de las partes del .zip, con tamaño y huella SHA-256
 // Programada: { action: "cron" } con la cabecera x-cron-secret = BACKUP_CRON_SECRET (la dispara pg_cron, ver
 //   supabase/programar-backup-mensual.sql). Es idempotente: si ya hay copia mensual este mes, no hace nada.
@@ -16,7 +16,7 @@
 //   storage/<bucket>/<ruta>    cada archivo de storage (el bucket «backups» no se copia a sí mismo)
 // El esquema (DDL, políticas y funciones) sale de supabase/migrations.
 //
-// El .zip se guarda en el bucket privado «backups», partido en trozos de 20 MB (el servicio de storage limita el tamaño por
+// El .zip se guarda en el bucket privado «backups», partido en trozos de 5 MB (el servicio de storage limita el tamaño por
 // objeto; por defecto 50 MB). Se conservan las 12 últimas copias de cada tipo.
 //
 // Variables: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY y SUPABASE_DB_URL (automáticas), BACKUP_CRON_SECRET (la define quien
@@ -49,11 +49,16 @@ const PUBLIC_FN = (env('PUBLIC_FUNCTIONS_URL') || 'https://planeacion.udes.edu.c
 const publicStorageUrl = (u?: string | null) => { if (!u) return null; const i = u.indexOf('/storage/v1/'); return i < 0 ? u : PUBLIC_FN + u.slice(i); };
 
 const BUCKET = 'backups';
-const PART_BYTES = 20 * 1024 * 1024;
+// Parte pequeña: subir un objeto copia el buffer varias veces en memoria (Blob/FormData) y el runtime limita ~150 MB.
+const PART_BYTES = 5 * 1024 * 1024;
 const KEEP = 12;
 const STALE_MS = 3 * 60 * 1000; // sin latido (cada 15 s) durante 3 min = la función murió
 const MAX_STORAGE_BYTES = Number(env('BACKUP_MAX_BYTES')) || 500 * 1024 * 1024;
-const ROWS_PER_INSERT = 200;
+const ROWS_PER_INSERT = 100;
+/** Tope de texto por INSERT: tablas con filas enormes (cuerpos de correo, adjuntos) no deben generar un solo lote de decenas de MB. */
+const MAX_INSERT_CHARS = 1_000_000;
+/** Tablas a omitir (schema.tabla separadas por coma) si alguna no cabe: BACKUP_EXCLUDE_TABLES. */
+const EXCLUDE = new Set(env('BACKUP_EXCLUDE_TABLES').split(',').map((x) => x.trim()).filter(Boolean));
 /** Ya comprimidos: se guardan tal cual en el .zip. */
 const STORED = /\.(pdf|png|jpe?g|webp|gif|zip|docx|xlsx|pptx|mp4|mov)$/i;
 /** Tablas de auth y storage que vale la pena conservar (sesiones y tokens son efímeros). */
@@ -111,13 +116,13 @@ class ZipOut {
     });
   }
   text(name: string, content: string) {
-    const f = new ZipDeflate(name, { level: 6 });
+    const f = new ZipDeflate(name, { level: 1 });
     this.zip.add(f);
     f.push(strToU8(content), true);
   }
   /** Abre un archivo para escribirlo por trozos: llamar a push() y terminar con end(). */
   open(name: string, stored = false) {
-    const f = stored ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 6 });
+    const f = stored ? new ZipPassThrough(name) : new ZipDeflate(name, { level: 1 });
     this.zip.add(f);
     return { push: (b: Uint8Array) => f.push(b, false), end: () => f.push(new Uint8Array(0), true) };
   }
@@ -165,7 +170,7 @@ async function setProgress(id: string, p: Progress) {
   await admin.from('system_backups').update({ progreso: p }).eq('id', id);
 }
 
-async function dumpTable(sql: ReturnType<typeof postgres>, zip: ZipOut, schema: string, table: string): Promise<number> {
+async function dumpTable(sql: ReturnType<typeof postgres>, zip: ZipOut, schema: string, table: string, onRows?: (n: number) => Promise<void>): Promise<number> {
   const cols = await sql<{ column_name: string }[]>`
     select column_name from information_schema.columns
     where table_schema = ${schema} and table_name = ${table} and is_generated = 'NEVER' order by ordinal_position`;
@@ -176,13 +181,24 @@ async function dumpTable(sql: ReturnType<typeof postgres>, zip: ZipOut, schema: 
   const enc = (s: string) => out.push(strToU8(s));
   enc(`-- ${schema}.${table}. Restaurar con session_replication_role = replica para no depender del orden de las llaves foráneas.\nset session_replication_role = replica;\n`);
   let total = 0;
-  await sql.unsafe(`select to_jsonb(t)::text as j from ${full} t`).cursor(ROWS_PER_INSERT, async (rows: { j: string }[]) => {
-    const body = `[${rows.map((r) => r.j).join(',')}]`;
+  const emit = (batch: string[]) => {
+    const body = `[${batch.join(',')}]`;
     let tag = 'bk';
     while (body.includes(`$${tag}$`)) tag += 'x';
     enc(`insert into ${full} (${colList}) overriding system value select ${colList} from jsonb_populate_recordset(null::${full}, $${tag}$${body}$${tag}$::jsonb) on conflict do nothing;\n`);
+  };
+  await sql.unsafe(`select to_jsonb(t)::text as j from ${full} t`).cursor(ROWS_PER_INSERT, async (rows: { j: string }[]) => {
+    let batch: string[] = [];
+    let chars = 0;
+    for (const r of rows) {
+      if (batch.length && chars + r.j.length > MAX_INSERT_CHARS) { emit(batch); batch = []; chars = 0; }
+      batch.push(r.j); chars += r.j.length;
+    }
+    if (batch.length) emit(batch);
     total += rows.length;
     await zip.drain();
+    if (onRows) await onRows(total);
+    await new Promise((r) => setTimeout(r, 0)); // cede el turno: latido y E/S no se quedan esperando a la compresión
   });
   out.end();
   return total;
@@ -216,8 +232,10 @@ async function runBackup(id: string, tipo: string) {
     let rows = 0;
     for (let i = 0; i < tables.length; i++) {
       const [s, t] = tables[i];
+      if (EXCLUDE.has(`${s}.${t}`)) { manifestTables[`${s}.${t}`] = 0; continue; }
       await progress({ fase: 'base_de_datos', tablas_total: tables.length, tablas_hechas: i, filas: rows, actual: `${s}.${t}` }, true);
-      const n = await dumpTable(sql, zip, s, t);
+      const base = rows;
+      const n = await dumpTable(sql, zip, s, t, (k) => progress({ fase: 'base_de_datos', tablas_total: tables.length, tablas_hechas: i, filas: base + k, actual: `${s}.${t}` }));
       manifestTables[`${s}.${t}`] = n;
       rows += n;
     }
@@ -352,9 +370,9 @@ async function start(tipo: 'mensual' | 'manual', actor: string | null) {
   const { data, error } = await admin.from('system_backups').insert({ tipo, creado_por: actor, progreso: { fase: 'iniciando' } }).select('id').single();
   if (error || !data) throw new HttpError(500, 'No se pudo registrar la copia.');
   await logEvent(data.id, tipo === 'mensual' ? 'programada' : 'crear', actor);
-  const job = runBackup(data.id, tipo);
-  // @ts-ignore EdgeRuntime existe en el runtime de funciones de Supabase
-  if (typeof EdgeRuntime !== 'undefined' && EdgeRuntime.waitUntil) EdgeRuntime.waitUntil(job);
+  // La petición queda abierta hasta que la copia termina: el runtime autoalojado solo concede unos segundos de trabajo
+  // después de responder (waitUntil), y las copias se cortaban a los ~5 s. El portal no espera la respuesta: consulta el avance.
+  await runBackup(data.id, tipo);
   return { id: data.id };
 }
 

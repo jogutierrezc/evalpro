@@ -85,9 +85,15 @@ export function SistemasApp() {
   async function generar() {
     if (creating || enCurso) return;
     setCreating(true); setError(null);
-    try { await crearCopia(); await load(); }
-    catch (e: any) { setError(e?.message || 'No se pudo iniciar la copia.'); await load(); }
-    finally { setCreating(false); }
+    // La función responde cuando la copia termina (puede tardar minutos): no se espera, se consulta el avance.
+    // Un error que llega enseguida es real (permisos, ya hay otra en curso); uno tardío suele ser solo el corte del proxy.
+    const t0 = Date.now();
+    crearCopia()
+      .catch((e: any) => { if (Date.now() - t0 < 15000) setError(e?.message || 'No se pudo iniciar la copia.'); })
+      .finally(() => { load(); });
+    await new Promise((r) => setTimeout(r, 1500));
+    await load();
+    setCreating(false);
   }
 
   async function detener() {
