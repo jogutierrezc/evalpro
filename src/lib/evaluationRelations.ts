@@ -25,18 +25,30 @@ export const normKey = (s: any) => strip(s).replace(/[\s_-]+/g, '_');
 
 export interface RoleIdentity { ids: Set<string>; keys: Set<string> }
 
-/** Todas las formas en que se puede nombrar un rol (id, clave y etiqueta), a partir de una o varias referencias. */
+/**
+ * Todas las formas en que se puede nombrar un rol (id, clave y etiqueta), a partir de una o varias referencias.
+ * La etiqueta solo cuenta si es única entre los roles: «Vicerrector» repetido en dos sedes no debe mezclarlas.
+ */
 export function roleIdentity(roles: RoleRow[], refs: { id?: string | null; name?: string | null }[]): RoleIdentity {
   const ids = new Set<string>();
   const keys = new Set<string>();
+  const labelIsUnique = (entry: RoleRow) => {
+    const l = normKey(entry.label);
+    if (!l) return false;
+    return !roles.some((r) => r !== entry && (normKey(r.label) === l || normKey(r.key) === l));
+  };
   for (const ref of refs) {
     if (ref.id) ids.add(ref.id);
     if (ref.name) keys.add(normKey(ref.name));
-    const entry = roles.find((r) => (ref.id && r.id === ref.id) || (ref.name && (normKey(r.key) === normKey(ref.name) || normKey(r.label) === normKey(ref.name))));
+    // Por id manda el id; si no hay id, por clave exacta y solo al final por etiqueta única.
+    const entry =
+      roles.find((r) => ref.id && r.id === ref.id) ||
+      roles.find((r) => ref.name && normKey(r.key) === normKey(ref.name)) ||
+      roles.find((r) => ref.name && normKey(r.label) === normKey(ref.name) && labelIsUnique(r));
     if (entry) {
       if (entry.id) ids.add(entry.id);
       keys.add(normKey(entry.key));
-      if (entry.label) keys.add(normKey(entry.label));
+      if (entry.label && labelIsUnique(entry)) keys.add(normKey(entry.label));
     }
   }
   return { ids, keys };
@@ -54,8 +66,9 @@ export function userRoleIdentity(roles: RoleRow[], u: Pick<User, 'role' | 'role_
   return roleIdentity(roles, [known ? { id: known.id, name: known.key } : { id: u.role_id, name: u.role }]);
 }
 
+// Con id en ambos lados decide el id (no se mezclan roles de otra sede aunque se parezcan); sin id, la clave normalizada.
 const matches = (identity: RoleIdentity, id?: string | null, key?: string | null) =>
-  (!!id && identity.ids.has(id)) || identity.keys.has(normKey(key));
+  id ? identity.ids.has(id) : !!key && identity.keys.has(normKey(key));
 
 export const isSelfRelation = (r: RelationRow) =>
   (!!r.evaluator_role_id && r.evaluator_role_id === r.evaluated_role_id) || normKey(r.evaluator_role_key) === normKey(r.evaluated_role_key);
@@ -77,11 +90,20 @@ export interface CandidatePool { users: User[]; managedIds: Set<string> }
 
 /** Reúne una sola vez a las personas que tienen al evaluador como jefe inmediato. */
 export async function loadCandidatePool(me: User, periodId?: string | null): Promise<CandidatePool> {
+  // Jefatura: user_managers es la fuente real (como en la pantalla Usuarios); users.manager_id solo vale para
+  // quien no tiene ninguna fila en user_managers, así un manager_id desfasado no muestra a quien ya no dirige.
   const [{ data: um }, { data: dm }] = await Promise.all([
     supabase.from('user_managers').select('user_id').eq('manager_id', me.id),
     supabase.from('users').select('id').eq('manager_id', me.id),
   ]);
-  const managedIds = new Set<string>([...(um || []).map((r: any) => r.user_id), ...(dm || []).map((r: any) => r.id)].filter((id) => id && id !== me.id));
+  const viaTable = new Set<string>((um || []).map((r: any) => r.user_id));
+  const legacy = (dm || []).map((r: any) => r.id).filter((id: string) => !viaTable.has(id));
+  const withOwnTable = new Set<string>();
+  for (let i = 0; i < legacy.length; i += 200) {
+    const { data } = await supabase.from('user_managers').select('user_id').in('user_id', legacy.slice(i, i + 200));
+    (data || []).forEach((r: any) => withOwnTable.add(r.user_id));
+  }
+  const managedIds = new Set<string>([...viaTable, ...legacy.filter((id: string) => !withOwnTable.has(id))].filter((id) => id && id !== me.id));
 
   const ids = [...managedIds];
   let users: User[] = [];

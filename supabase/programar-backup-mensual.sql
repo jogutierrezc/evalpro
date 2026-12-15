@@ -14,7 +14,7 @@
 --      y reiniciarlo. Usa exactamente el mismo valor abajo.
 --   3. Que existan las extensiones pg_cron y pg_net (Dashboard → Database → Extensions).
 --
--- Cuándo corre: día 1 de cada mes a las 2:00 a. m. de Colombia (= 07:00 UTC). La función responde al instante y sigue en segundo plano.
+-- Cuándo corre: día 1 de cada mes a las 2:00 a. m. de Colombia (= 07:00 UTC); si falla, reintenta los días 2 a 5 (máx. 3 fallos). La función responde al instante y sigue en segundo plano.
 -- Para quitarla:  select cron.unschedule('evalpro-backup-mensual');
 
 create extension if not exists pg_cron;
@@ -25,7 +25,7 @@ where exists (select 1 from cron.job where jobname = 'evalpro-backup-mensual');
 
 select cron.schedule(
   'evalpro-backup-mensual',
-  '0 7 1 * *',
+  '0 7 1-5 * *',   -- días 1 a 5: la función es idempotente (si ya hay copia del mes no hace nada) y así reintenta si falla
   $job$
   select net.http_post(
     url := 'http://supabase-kong:8000/functions/v1/backups',          -- URL interna de Kong en esa instancia (cámbiala si el nombre difiere)

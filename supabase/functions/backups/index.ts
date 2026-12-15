@@ -15,7 +15,7 @@
 //   storage/<bucket>/<ruta>    cada archivo de storage (el bucket «backups» no se copia a sí mismo)
 // El esquema (DDL, políticas y funciones) sale de supabase/migrations.
 //
-// El .zip se guarda en el bucket privado «backups», partido en trozos de 40 MB (el servicio de storage limita el tamaño por
+// El .zip se guarda en el bucket privado «backups», partido en trozos de 20 MB (el servicio de storage limita el tamaño por
 // objeto; por defecto 50 MB). Se conservan las 12 últimas copias de cada tipo.
 //
 // Variables: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY y SUPABASE_DB_URL (automáticas), BACKUP_CRON_SECRET (la define quien
@@ -48,7 +48,7 @@ const PUBLIC_FN = (env('PUBLIC_FUNCTIONS_URL') || 'https://planeacion.udes.edu.c
 const publicStorageUrl = (u?: string | null) => { if (!u) return null; const i = u.indexOf('/storage/v1/'); return i < 0 ? u : PUBLIC_FN + u.slice(i); };
 
 const BUCKET = 'backups';
-const PART_BYTES = 40 * 1024 * 1024;
+const PART_BYTES = 20 * 1024 * 1024;
 const KEEP = 12;
 const STALE_MS = 45 * 60 * 1000;
 const MAX_STORAGE_BYTES = Number(env('BACKUP_MAX_BYTES')) || 500 * 1024 * 1024;
@@ -89,14 +89,23 @@ const logEvent = (backup_id: string | null, accion: string, actor: string | null
 
 /* ---------- empaquetado ---------- */
 
+/**
+ * Arma el .zip y lo va guardando en el bucket por partes mientras se genera, para que la memoria no crezca con el tamaño de la
+ * copia (el runtime de funciones autoalojado limita la memoria a ~150 MB). Hay que llamar a drain() tras cada escritura grande.
+ */
 class ZipOut {
-  chunks: Uint8Array[] = [];
-  size = 0;
+  private queue: Uint8Array[] = [];
+  private queued = 0;
   private zip: Zip;
-  constructor() {
+  readonly sha = createHash('sha256');
+  size = 0;
+  parts = 0;
+  readonly uploaded: string[] = [];
+  constructor(private prefix: string) {
     this.zip = new Zip((err, data) => {
       if (err) throw err;
-      this.chunks.push(data);
+      this.queue.push(data);
+      this.queued += data.length;
       this.size += data.length;
     });
   }
@@ -117,6 +126,34 @@ class ZipOut {
     f.end();
   }
   finish() { this.zip.end(); }
+  /** Sube las partes completas que haya acumuladas (todas, con final = true). */
+  async drain(final = false) {
+    while (this.queued >= PART_BYTES || (final && this.queued > 0)) {
+      const len = Math.min(PART_BYTES, this.queued);
+      const buf = new Uint8Array(len);
+      let off = 0;
+      while (off < len) {
+        const c = this.queue[0];
+        const take = Math.min(c.length, len - off);
+        buf.set(c.subarray(0, take), off);
+        off += take;
+        if (take === c.length) this.queue.shift(); else this.queue[0] = c.subarray(take);
+      }
+      this.queued -= len;
+      this.sha.update(buf);
+      const n = this.parts + 1;
+      const path = `${this.prefix}.part${pad(n, 3)}`;
+      let lastErr = '';
+      let ok = false;
+      for (let intento = 0; intento < 3 && !ok; intento++) {
+        const { error } = await admin.storage.from(BUCKET).upload(path, buf, { contentType: 'application/octet-stream', upsert: true });
+        if (error) lastErr = error.message; else ok = true;
+      }
+      if (!ok) throw new Error(`No se pudo guardar la parte ${n}: ${lastErr}`);
+      this.parts = n;
+      this.uploaded.push(path);
+    }
+  }
 }
 
 /* ---------- copia ---------- */
@@ -144,6 +181,7 @@ async function dumpTable(sql: ReturnType<typeof postgres>, zip: ZipOut, schema: 
     while (body.includes(`$${tag}$`)) tag += 'x';
     enc(`insert into ${full} (${colList}) overriding system value select ${colList} from jsonb_populate_recordset(null::${full}, $${tag}$${body}$${tag}$::jsonb) on conflict do nothing;\n`);
     total += rows.length;
+    await zip.drain();
   });
   out.end();
   return total;
@@ -154,10 +192,9 @@ async function runBackup(id: string, tipo: string) {
   if (!dbUrl) throw new Error('Falta SUPABASE_DB_URL en la función.');
   const started = Date.now();
   const sql = postgres(dbUrl, { max: 1, prepare: false, onnotice: () => {} });
-  const zip = new ZipOut();
-  const uploaded: string[] = [];
   const when = bogota();
   const prefix = `${when.y}/${when.m}/evalpro-${when.y}-${when.m}-${when.d}-${when.h}${when.min}-${id.slice(0, 8)}.zip`;
+  const zip = new ZipOut(prefix);
   let lastWrite = 0;
   const progress = async (p: Progress, force = false) => {
     if (!force && Date.now() - lastWrite < 1500) return;
@@ -182,6 +219,7 @@ async function runBackup(id: string, tipo: string) {
     const seqs = await sql<{ schemaname: string; sequencename: string; last_value: string }[]>`
       select schemaname, sequencename, last_value::text from pg_sequences where schemaname in ('public', 'auth') and last_value is not null`;
     zip.text('db/_secuencias.sql', seqs.map((x) => `select setval('${q(x.schemaname)}.${q(x.sequencename)}', ${x.last_value}, true);`).join('\n') + '\n');
+    await zip.drain();
 
     /* 2. Storage */
     const objs = await sql<{ bucket_id: string; name: string; size: string }[]>`
@@ -205,6 +243,8 @@ async function runBackup(id: string, tipo: string) {
       }
       if (!bytes) throw new Error(`No se pudo leer ${o.bucket_id}/${o.name}: ${lastErr}`);
       zip.file(`storage/${o.bucket_id}/${o.name}`, bytes);
+      bytes = null;
+      await zip.drain();
     }
 
     /* 3. Manifiesto y cierre del .zip */
@@ -229,47 +269,21 @@ async function runBackup(id: string, tipo: string) {
     ].join('\n'));
     zip.finish();
 
-    /* 4. Partes en el bucket privado y huella del .zip completo */
+    /* 4. Últimas partes y huella del .zip completo */
     await progress({ fase: 'guardando', tablas_total: tables.length, tablas_hechas: tables.length, filas: rows, archivos_total: objs.length, archivos_hechos: objs.length }, true);
-    const sha = createHash('sha256');
-    let part: Uint8Array[] = [];
-    let partSize = 0;
-    let n = 0;
-    const flush = async () => {
-      if (!partSize) return;
-      const buf = new Uint8Array(partSize);
-      let off = 0;
-      for (const c of part) { buf.set(c, off); off += c.length; }
-      n++;
-      const path = `${prefix}.part${pad(n, 3)}`;
-      const { error } = await admin.storage.from(BUCKET).upload(path, buf, { contentType: 'application/octet-stream', upsert: true });
-      if (error) throw new Error(`No se pudo guardar la parte ${n}: ${error.message}`);
-      uploaded.push(path);
-      part = []; partSize = 0;
-    };
+    await zip.drain(true);
+    const n = zip.parts;
     const total = zip.size;
-    while (zip.chunks.length) {
-      let c = zip.chunks.shift()!;
-      sha.update(c);
-      while (partSize + c.length > PART_BYTES) {
-        const room = PART_BYTES - partSize;
-        part.push(c.subarray(0, room)); partSize += room;
-        c = c.subarray(room);
-        await flush();
-      }
-      part.push(c); partSize += c.length;
-    }
-    await flush();
 
     await admin.from('system_backups').update({
-      estado: 'ok', terminado_en: finishedAt, archivo: prefix, partes: n, bytes: total, sha256: sha.digest('hex'),
+      estado: 'ok', terminado_en: finishedAt, archivo: prefix, partes: n, bytes: total, sha256: zip.sha.digest('hex'),
       tablas: tables.length, filas: rows, archivos: objs.length, bytes_archivos: storageBytes,
       progreso: { fase: 'listo', segundos: Math.round((Date.now() - started) / 1000) }, error: null,
     }).eq('id', id);
     await retention(tipo);
   } catch (e) {
     console.error('[backups] fallo', e);
-    if (uploaded.length) await admin.storage.from(BUCKET).remove(uploaded).catch(() => {});
+    if (zip.uploaded.length) await admin.storage.from(BUCKET).remove(zip.uploaded).catch(() => {});
     await admin.from('system_backups').update({
       estado: 'error', terminado_en: new Date().toISOString(), error: String((e as Error)?.message ?? e).slice(0, 600),
     }).eq('id', id);
@@ -308,6 +322,9 @@ async function start(tipo: 'mensual' | 'manual', actor: string | null) {
     const first = new Date(Date.UTC(Number(b.y), Number(b.m) - 1, 1, 5)).toISOString();
     const { data: dup } = await admin.from('system_backups').select('id').eq('tipo', 'mensual').in('estado', ['ok', 'en_curso']).gte('iniciado_en', first).limit(1);
     if (dup?.length) return { skipped: true };
+    // El cron reintenta los primeros días del mes si la copia falló; se detiene tras 3 fallos para no repetir sin fin.
+    const { count: fallos } = await admin.from('system_backups').select('id', { count: 'exact', head: true }).eq('tipo', 'mensual').eq('estado', 'error').gte('iniciado_en', first);
+    if ((fallos ?? 0) >= 3) return { skipped: true, motivo: 'Tres intentos fallidos este mes; revisar el error y lanzar una copia manual.' };
   }
   const { data, error } = await admin.from('system_backups').insert({ tipo, creado_por: actor, progreso: { fase: 'iniciando' } }).select('id').single();
   if (error || !data) throw new HttpError(500, 'No se pudo registrar la copia.');
